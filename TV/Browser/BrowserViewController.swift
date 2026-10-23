@@ -1278,6 +1278,8 @@ final class BrowserViewController: UIViewController {
             toast.show("Blocked a pop-up", for: 2)
         case "adBlocked":
             toast.show("Blocked a jump to an ad page", for: 2)
+        case "bigBlur":
+            PageHealthLog.record("blur", url: web?.url, detail: body["detail"] as? String ?? "")
         default:
             break
         }

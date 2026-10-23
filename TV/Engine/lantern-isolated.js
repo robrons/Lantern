@@ -819,6 +819,79 @@
     requestAnimationFrame(stepGlide);
   }
 
+  // ---- Huge blurred backgrounds ----
+  //
+  // Pages often put a blurred copy of a poster behind everything, scaled up so the blur's soft
+  // edges fall off screen. On the TV the engine draws such a blur into several huge images at
+  // once, sized by the element, its scaling and the blur's reach; two or three of them take a
+  // page past the TV's memory limit within a second, and tvOS stops it. So for a blur bigger
+  // than the screen, the scaling is dropped (it's bigger than the screen anyway) and the blur
+  // is softened less, which still looks blurred but costs a fraction of the memory.
+
+  const MAX_BIG_BLUR = 30;
+
+  const blurRadius = (filter) => {
+    const match = /blur\(([\d.]+)px\)/.exec(filter);
+    return match ? parseFloat(match[1]) : 0;
+  };
+
+  // The transform without its scaling: only its shift is kept. Null for anything else.
+  function unscaled(transform) {
+    const m = /^matrix(3d)?\((.+)\)$/.exec(transform);
+    if (!m) return null;
+    const v = m[2].split(',').map(parseFloat);
+    if (m[1]) {
+      if (v[1] || v[2] || v[4] || v[6] || v[8] || v[9]) return null;
+      return Math.max(v[0], v[5]) > 1.01 ? `translate(${v[12]}px, ${v[13]}px)` : null;
+    }
+    if (v[1] || v[2]) return null;
+    return Math.max(v[0], v[3]) > 1.01 ? `translate(${v[4]}px, ${v[5]}px)` : null;
+  }
+
+  // Each huge blur is noted once in the TV's page log, so pages that still run out of memory
+  // can be looked into.
+  const notedBlurs = new WeakSet();
+
+  function tameBlur(el) {
+    const style = getComputedStyle(el);
+    if (style.filter === 'none' || blurRadius(style.filter) < 20) return;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height < innerWidth * innerHeight * 1.5) return;
+    const original = `${style.filter}, transform ${style.transform}`;
+    const transform = style.transform === 'none' ? null : unscaled(style.transform);
+    if (transform) el.style.setProperty('transform', transform, 'important');
+    const capped = blurRadius(style.filter) > MAX_BIG_BLUR;
+    if (capped) el.style.setProperty('filter', style.filter.replace(/blur\([\d.]+px\)/, `blur(${MAX_BIG_BLUR}px)`), 'important');
+    if (!notedBlurs.has(el)) {
+      notedBlurs.add(el);
+      post({
+        type: 'bigBlur',
+        detail: `${el.tagName.toLowerCase()} ${Math.round(r.width)}x${Math.round(r.height)} in ${innerWidth}x${innerHeight} `
+          + `at ${Math.round(performance.now())}ms, ${original}${transform ? ', scaling dropped' : ''}${capped ? ', blur softened less' : ''}`,
+      });
+    }
+  }
+
+  function tameBlurIn(node) {
+    if (node.nodeType !== 1) return;
+    tameBlur(node);
+    for (const el of node.getElementsByTagName('*')) tameBlur(el);
+  }
+
+  // Checked as elements arrive or change, which is before they're first drawn, and again once
+  // the page's style sheets have loaded.
+  if (!isVerificationFrame) {
+    new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes') tameBlur(record.target);
+        else for (const node of record.addedNodes) tameBlurIn(node);
+      }
+    }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+    for (const type of ['DOMContentLoaded', 'load']) {
+      window.addEventListener(type, () => { if (document.documentElement) tameBlurIn(document.documentElement); });
+    }
+  }
+
   // ---- Page details for the library ----
 
   function bestIcon() {
