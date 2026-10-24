@@ -28,6 +28,9 @@ NS_SWIFT_UI_ACTOR
 - (void)webView:(LanternWebView *)webView didOpenPopup:(LanternWebView *)popup;
 /// The page closed its own window (as sign-in windows do when they're finished).
 - (void)webViewDidClose:(LanternWebView *)webView;
+/// The page has drawn enough to look like itself: its first meaningful paint, or, when it came
+/// back from `savedState`, most of what it showed before.
+- (void)webViewDidDrawPage:(LanternWebView *)webView;
 /// Asked before any page or frame loads, including redirects. Returning YES stops it.
 - (BOOL)webView:(LanternWebView *)webView shouldBlockURL:(NSURL *)url mainFrame:(BOOL)isMainFrame;
 /// Asked before a page loads; returning an address loads that instead (used for SafeSearch).
@@ -88,6 +91,14 @@ NS_SWIFT_UI_ACTOR
 /// Shuts down a page that has frozen, so you can leave it. The delegate is told the page's
 /// process stopped, and the view is ready to load something else.
 - (void)stopFrozenPage;
+
+/// The page's history with each page's scroll position, form contents and script state, to
+/// bring the page back after its view is thrown away. nil if the engine can't save it.
+@property (nonatomic, readonly, nullable) NSData *savedState;
+
+/// Brings back a page from `savedState`: its history, then the page itself, loaded the way Back
+/// loads one (from the disk cache where it can). Returns NO, loading nothing, if it can't.
+- (BOOL)restoreSavedState:(NSData *)state;
 
 - (void)loadURL:(NSURL *)url;
 - (void)goBack;

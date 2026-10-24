@@ -12,11 +12,17 @@ final class BrowserViewController: UIViewController {
     var onTabsChange: (([Site], Int) -> Void)?
 
     private let library: Library
-    /// Open tabs, at most three. The one on screen has its page loaded; the others are paused
-    /// and then unloaded to save memory, and reload where you left off when you return.
+    /// Open tabs, at most five. Only the one on screen has its page loaded: two heavy pages at
+    /// once (a video site and a news site with live video) are more than the TV can hold. The
+    /// others reload where you left off when you return, behind a picture of how you left them.
     private var tabs: [BrowserTab] = []
     private var currentTabIndex = 0
-    static let maxTabs = 3
+    static let maxTabs = 5
+    /// A returning tab's picture, over its page until the page has drawn where you were.
+    private let coverView = UIImageView()
+    private var coverTimeout: DispatchWorkItem?
+    /// The returning tab being scrolled back to where you were, if any.
+    private weak var restoringTab: BrowserTab?
     /// Set by New Tab: the next page you open from the home screen gets a tab of its own.
     private var openNextInNewTab = false
     private var currentTab: BrowserTab? { tabs.indices.contains(currentTabIndex) ? tabs[currentTabIndex] : nil }
@@ -43,6 +49,20 @@ final class BrowserViewController: UIViewController {
     private var pointerVisible = true
     private var trail: [(time: CFTimeInterval, point: CGPoint)] = []
     private var panStart: (time: CFTimeInterval, point: CGPoint)?
+    /// What the current swipe does, decided by how it starts: a quick up-or-down start scrolls
+    /// the page with the thumb, anything else moves the pointer.
+    private enum SwipeKind { case undecided, pointer, scroll, tabFlick }
+    /// How long a quick sideways swipe has to be a flick to another tab before it counts as
+    /// moving the pointer instead.
+    private static let tabFlickTime: CFTimeInterval = 0.22
+    /// When the last swipe ended and whether it switched tabs. A flick to another tab comes on
+    /// its own: one straight after pointing or scrolling is taken as part of that.
+    private var lastSwipeEnd: CFTimeInterval = 0
+    private var lastSwipeSwitchedTab = false
+    private var tabFlickStartVelocity = CGPoint.zero
+    private var swipeKind = SwipeKind.undecided
+    private var scriptDragInFlight = false
+    private var pendingScriptDrag: CGFloat = 0
     private var lastTranslation = CGPoint.zero
     private var lastHover: CFTimeInterval = 0
     private var hoverWork: DispatchWorkItem?
@@ -109,7 +129,7 @@ final class BrowserViewController: UIViewController {
     private static let hintCountKey = "remoteHintShown"
     private static let pointerSpeedKey = "pointerSpeedLevel"
     private static let pointerSpeeds: [(name: String, value: CGFloat)] = [("Slow", 1), ("Normal", 1.6), ("Fast", 2.3)]
-    /// How fast the pointer moves, by name. Flicks scale with it too: Fast flicks further.
+    /// How fast the pointer moves, by name. Scrolling scales with it too: Fast scrolls further.
     private var pointerSpeedName: String {
         get {
             let stored = UserDefaults.standard.string(forKey: Self.pointerSpeedKey) ?? ""
@@ -120,8 +140,10 @@ final class BrowserViewController: UIViewController {
     private var pointerSpeed: CGFloat {
         Self.pointerSpeeds.first { $0.name == pointerSpeedName }?.value ?? 1.6
     }
-    /// Flick distance relative to Normal.
+    /// Scrolling speed relative to Normal.
     private var flickScale: CGFloat { pointerSpeed / 1.6 }
+    /// Page points scrolled per point of thumb movement; faster pointer speeds scroll further.
+    private var dragGain: CGFloat { 0.4 * flickScale }
     /// What "100%" means underneath. Pages lay out to the TV's full width, where text is as
     /// small as on a computer screen; 1.5x makes 100% comfortable from the couch.
     static let baseZoom: CGFloat = 1.5
@@ -182,6 +204,9 @@ final class BrowserViewController: UIViewController {
         targetOutline.backgroundColor = UIColor.white.withAlphaComponent(0.08)
         targetOutline.alpha = 0
         view.addSubview(targetOutline)
+
+        coverView.isUserInteractionEnabled = false
+        coverView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(pointer)
 
         toast.translatesAutoresizingMaskIntoConstraints = false
@@ -245,6 +270,16 @@ final class BrowserViewController: UIViewController {
     // MARK: Pages
 
     func load(_ url: URL) {
+        if url.scheme == "lantern" {
+            // Test-only screens, shown over whatever is up once the browser is on screen.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                guard let self else { return }
+                var top: UIViewController = self.view.window?.rootViewController ?? self
+                while let presented = top.presentedViewController { top = presented }
+                top.present(MicTestViewController(), animated: true)
+            }
+            return
+        }
         guard isViewLoaded, LanternWebView.isEngineAvailable() else {
             pendingURL = url
             return
@@ -259,13 +294,21 @@ final class BrowserViewController: UIViewController {
         }
         openNextInNewTab = false
         guard let tab = currentTab else { return }
+        // A new page in this tab; the video you left is gone.
+        tab.videoTime = nil
         loadedPage(for: tab).loadURL(url)
     }
 
     /// Returns to the tab you were on (the home screen's Continue tile).
     func resumeCurrentTab() {
         openNextInNewTab = false
-        if let tab = currentTab, tab.web == nil { switchToTab(at: currentTabIndex) }
+        guard let tab = currentTab else { return }
+        if let page = tab.web {
+            tab.returns += 1
+            returnToVideo(of: tab, in: page)
+        } else {
+            switchToTab(at: currentTabIndex)
+        }
     }
 
     /// Opens one of the tabs from the home screen.
@@ -298,12 +341,16 @@ final class BrowserViewController: UIViewController {
     private func switchToTab(at index: Int, loading url: URL? = nil) {
         guard tabs.indices.contains(index) else { return }
         closePopup()
-        if index != currentTabIndex, let leaving = currentTab {
-            sendToBackground(leaving)
-        }
+        hideCover()
+        let leaving = index != currentTabIndex ? currentTab : nil
+        if let leaving { sendToBackground(leaving) }
         currentTabIndex = index
         let tab = tabs[index]
+        tab.returns += 1
         tab.unloadWork?.cancel()
+        // Nothing else stays loaded; the tab you just left goes as soon as it has noted where its
+        // video was.
+        for other in tabs where other !== tab && other !== leaving { unload(other) }
         let wasUnloaded = tab.web == nil
         let page = loadedPage(for: tab)
         page.isHidden = false
@@ -311,7 +358,19 @@ final class BrowserViewController: UIViewController {
             page.loadURL(url)
         } else if wasUnloaded, let saved = tab.url {
             tab.restoreScrollOnLoad = true
-            page.loadURL(saved)
+            // The engine's saved state brings back the tab's history and form contents too, and
+            // loads the page the way Back does, from the disk cache where it can.
+            let restored = tab.savedState.map(page.restoreSavedState) ?? false
+            if !restored { page.loadURL(saved) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak page] in
+                // The saved state didn't take; load the address instead.
+                guard let page, page.url == nil, !page.isLoading else { return }
+                page.loadURL(saved)
+            }
+            showCover(for: tab, over: page)
+        } else if tab.restoreScrollOnLoad {
+            // You left it before it got back to where you were; carry on.
+            restoreScroll(of: tab, in: page)
         }
         for other in tabs where other !== tab { other.web?.isHidden = true }
 
@@ -323,30 +382,81 @@ final class BrowserViewController: UIViewController {
         webViewStateDidChange(page)
         publishTabs()
         showPointer()
+        if !wasUnloaded && url == nil {
+            // Still loaded: its video is paused where you left it, full screen if it was.
+            mediaSeen = tab.mediaSeen
+            if tab.inTheater { setTheater(true) }
+            returnToVideo(of: tab, in: page)
+        }
     }
 
-    /// Pauses a tab you've left and unloads it after 20 seconds, freeing its memory.
+    /// A quick flick left goes to the next tab and a flick right to the one before, as swiping
+    /// along the address bar does in Safari on an iPhone.
+    private func flickToTab(_ step: Int) {
+        let index = currentTabIndex + step
+        guard tabs.indices.contains(index) else {
+            toast.show(step > 0 ? "This is the last tab." : "This is the first tab.", for: 2)
+            return
+        }
+        captureCover()
+        switchToTab(at: index)
+        let title = toolbarModel.tabTitles.indices.contains(index) ? toolbarModel.tabTitles[index] : ""
+        toast.show("Tab \(index + 1) of \(tabs.count)  \u{00B7}  \(title)", for: 2)
+    }
+
+    /// Pauses a tab you've left and unloads it as soon as its page has said where its video was
+    /// (or after a second, if the page doesn't answer), freeing its memory.
     private func sendToBackground(_ tab: BrowserTab) {
         guard let page = tab.web else { return }
-        run(PageScripts.call("media", "pause"), in: page)
-        tab.url = page.url ?? tab.url
-        tab.title = page.title ?? tab.title
-        tab.scrollY = page.scrollView?.contentOffset.y ?? tab.scrollY
+        noteAddress(of: tab, from: page)
+        // A page still coming back isn't where you were yet; keep where you were.
+        if !tab.restoreScrollOnLoad { tab.scrollY = page.scrollView?.contentOffset.y ?? tab.scrollY }
         page.isHidden = true
         let work = DispatchWorkItem { [weak self, weak tab] in
+            // Unless you've already come back to it.
             guard let self, let tab, tab !== self.currentTab else { return }
             self.unload(tab)
         }
         tab.unloadWork?.cancel()
         tab.unloadWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+        leave(tab, page: page) {
+            if !work.isCancelled { work.perform() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    /// Pauses the tab on screen as you leave it, and notes how it was (where its video was, and
+    /// whether it was full screen) to bring it back that way. Sites like YouTube start their
+    /// video over once it's off screen, so its place is noted now.
+    private func leave(_ tab: BrowserTab, page: LanternWebView, then done: (() -> Void)? = nil) {
+        tab.mediaSeen = mediaSeen
+        tab.inTheater = inTheater
+        let returns = tab.returns
+        run(PageScripts.call("leaveTab"), in: page) { [weak tab] result in
+            // A tab still waiting to put its video back keeps where that was, and an answer that
+            // comes after you're back is too late to matter.
+            if let tab, tab.videoTime == nil, tab.returns == returns {
+                tab.videoTime = result as? Double
+            }
+            done?()
+        }
     }
 
     private func unload(_ tab: BrowserTab) {
+        tab.unloadWork?.cancel()
+        tab.unloadWork = nil
         guard let page = tab.web else { return }
-        tab.url = page.url ?? tab.url
-        tab.title = page.title ?? tab.title
-        tab.scrollY = page.scrollView?.contentOffset.y ?? tab.scrollY
+        noteAddress(of: tab, from: page)
+        // A page still coming back isn't where you were yet, and the engine's record of it is
+        // missing what hasn't loaded; keep what the tab had.
+        if !tab.restoreScrollOnLoad {
+            tab.scrollY = page.scrollView?.contentOffset.y ?? tab.scrollY
+            tab.savedState = page.savedState
+        }
+        // The page comes back fresh: not full screen, and its video is announced again once
+        // it has been put back.
+        tab.mediaSeen = false
+        tab.inTheater = false
         page.delegate = nil
         page.removeFromSuperview()
         tab.web = nil
@@ -383,6 +493,7 @@ final class BrowserViewController: UIViewController {
         let tab = tabs[index]
         tab.unloadWork?.cancel()
         closePopup()
+        hideCover()
         unload(tab)
         tabs.remove(at: index)
         if tabs.isEmpty {
@@ -402,11 +513,31 @@ final class BrowserViewController: UIViewController {
         let sites = tabs.compactMap(\.site)
         onTabsChange?(sites, max(0, currentTabIndex))
         toolbarModel.tabTitles = tabs.map { tab in
-            let title = tab.web?.title ?? tab.title
+            let title = Self.shortTitle(tab.title)
             return title.isEmpty ? (tab.site?.host ?? "New Tab") : title
         }
         toolbarModel.currentTab = currentTabIndex
         toolbarModel.canAddTab = tabs.count < Self.maxTabs
+    }
+
+    /// A page title without the site's name after it ("Paris - Wikipedia" is "Paris"), since
+    /// with five tabs each title gets only a few words.
+    private static func shortTitle(_ title: String) -> String {
+        for separator in [" - ", " \u{2013} ", " \u{2014} ", " | "] {
+            if let range = title.range(of: separator) {
+                let first = title[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                if first.count >= 3 { return first }
+            }
+        }
+        return title
+    }
+
+    /// Keeps a tab's address and title up to date. A page reloading has no title until it
+    /// loads, so the tab keeps the one it had, unless it's on a different page now.
+    private func noteAddress(of tab: BrowserTab, from page: LanternWebView) {
+        let newPage = page.url != nil && page.url.map(Library.key(for:)) != tab.url.map(Library.key(for:))
+        tab.url = page.url ?? tab.url
+        if let title = page.title, !title.isEmpty || newPage { tab.title = title }
     }
 
     private func tab(for page: LanternWebView) -> BrowserTab? {
@@ -422,7 +553,104 @@ final class BrowserViewController: UIViewController {
         hideToolbar()
         hint.hide()
         saveSnapshot()
+        captureCover()
+        if let tab = currentTab, let page = tab.web { leave(tab, page: page) }
         onClose?()
+    }
+
+    // MARK: Returning to a tab
+
+    /// Keeps a picture of the page as it looks now, to show while the tab reloads if it gets
+    /// unloaded. Taken as you open the menu or go home, the two ways to leave a tab.
+    private func captureCover() {
+        // A page still coming back would be pictured half drawn; its old picture still holds.
+        guard let tab = currentTab, let page = tab.web, page.url != nil, !tab.restoreScrollOnLoad else { return }
+        // 1920 pixels across even on a 4K TV: it's only up for a moment, and stays small.
+        page.takeSnapshot(withWidth: view.bounds.width / max(1, traitCollection.displayScale)) { [weak tab] image in
+            guard let image else { return }
+            DispatchQueue.global(qos: .utility).async {
+                let data = image.jpegData(compressionQuality: 0.6)
+                DispatchQueue.main.async { tab?.cover = data }
+            }
+        }
+    }
+
+    /// Shows a returning tab's picture over its page while the page reloads.
+    private func showCover(for tab: BrowserTab, over page: LanternWebView) {
+        guard let data = tab.cover, let image = UIImage(data: data) else { return }
+        coverView.image = image
+        coverView.frame = view.bounds
+        coverView.alpha = 1
+        view.insertSubview(coverView, aboveSubview: page)
+        // A page that never gets there is shown as it is.
+        let work = DispatchWorkItem { [weak self] in self?.hideCover(animated: true) }
+        coverTimeout?.cancel()
+        coverTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
+    }
+
+    private func hideCover(animated: Bool = false) {
+        coverTimeout?.cancel()
+        coverTimeout = nil
+        guard coverView.superview != nil else { return }
+        guard animated else {
+            coverView.removeFromSuperview()
+            coverView.image = nil
+            return
+        }
+        UIView.animate(withDuration: 0.25, animations: {
+            self.coverView.alpha = 0
+        }, completion: { _ in
+            // Unless another tab's picture went up meanwhile.
+            guard self.coverView.alpha == 0 else { return }
+            self.coverView.removeFromSuperview()
+            self.coverView.image = nil
+        })
+    }
+
+    /// Scrolls a returning tab back to where you were, then uncovers it. Pages often grow as
+    /// they load, so it keeps trying for a few seconds until the page is long enough.
+    private func restoreScroll(of tab: BrowserTab, in webView: LanternWebView, attempt: Int = 0) {
+        guard attempt > 0 || restoringTab !== tab else { return }
+        restoringTab = tab
+        guard tab === currentTab, webView === tab.web, tab.restoreScrollOnLoad, let scrollView = webView.scrollView else {
+            if restoringTab === tab { restoringTab = nil }
+            return
+        }
+        let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        let y = min(tab.scrollY, maxY)
+        if abs(scrollView.contentOffset.y - y) > 1 {
+            scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: y), animated: false)
+        }
+        guard maxY >= tab.scrollY || attempt >= 20 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak tab, weak webView] in
+                guard let self, let tab, let webView else { return }
+                self.restoreScroll(of: tab, in: webView, attempt: attempt + 1)
+            }
+            return
+        }
+        restoringTab = nil
+        tab.restoreScrollOnLoad = false
+        // A moment for the page to draw at its new position.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak tab] in
+            guard let self, tab === self.currentTab else { return }
+            self.hideCover(animated: true)
+        }
+    }
+
+    /// You've started using a returning tab: leave it where it is and show the real page.
+    private func stopRestoring() {
+        currentTab?.restoreScrollOnLoad = false
+        currentTab?.videoTime = nil
+        hideCover(animated: true)
+    }
+
+    /// Sends a tab's video back to where you were when you left: once the page has started
+    /// drawing for a tab that reloaded, straight away for one still loaded.
+    private func returnToVideo(of tab: BrowserTab, in webView: LanternWebView) {
+        guard let time = tab.videoTime, tab === currentTab, webView === tab.web else { return }
+        tab.videoTime = nil
+        run(PageScripts.call("returnToVideo", time), in: webView)
     }
 
     private func saveSnapshot() {
@@ -575,6 +803,8 @@ final class BrowserViewController: UIViewController {
         hoverAgain = false
         scriptScrollInFlight = false
         pendingScriptScroll = .zero
+        scriptDragInFlight = false
+        pendingScriptDrag = 0
         stopGlide()
     }
 
@@ -631,6 +861,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func pressBegan(_ type: UIPress.PressType) {
+        stopRestoring()
         switch type {
         case .select:
             // Fingers drift as they press; click where the pointer was a moment before.
@@ -685,7 +916,8 @@ final class BrowserViewController: UIViewController {
             isLive: body["live"] as? Bool == true,
             pageURL: (body["page"] as? String).flatMap(URL.init(string:)),
             userAgent: body["agent"] as? String,
-            captions: (body["captions"] as? [String: Any]).map(NativePlayerViewController.Captions.init)
+            captions: (body["captions"] as? [String: Any]).map(NativePlayerViewController.Captions.init),
+            pageTitles: (body["titles"] as? [String] ?? []) + [web.title ?? ""]
         )
         web.fetchCookies { [weak self] cookies in
             guard let self, self.presentedViewController == nil else { return }
@@ -728,7 +960,12 @@ final class BrowserViewController: UIViewController {
             if inTheater || mediaSeen {
                 run(PageScripts.call("media", "toggle"))
             } else {
-                toast.show("Nothing is playing. Hold the click to open the menu.", for: 3)
+                // The page may still know a video it hasn't announced here, like one put back
+                // where you left it after its tab reloaded.
+                run(PageScripts.call("media", "toggle")) { [weak self] result in
+                    guard result as? Bool != true else { return }
+                    self?.toast.show("Nothing is playing. Hold the click to open the menu.", for: 3)
+                }
             }
         case .upArrow:
             if !inTheater { pageScroll(-1) }
@@ -814,18 +1051,7 @@ final class BrowserViewController: UIViewController {
         let scrollsHorizontally = size.width > bounds.width + 1
         guard (dy != 0 && scrollsVertically) || (dx != 0 && scrollsHorizontally) else { return false }
 
-        if glideLink == nil || glideScrollView !== scrollView {
-            stopGlide()
-            // The outline would hop from link to link as the page moves under the pointer; it
-            // comes back when the page stops.
-            hideTargetOutline()
-            glideScrollView = scrollView
-            glidePosition = scrollView.contentOffset
-            glideLastStep = CACurrentMediaTime()
-            let link = CADisplayLink(target: self, selector: #selector(stepGlide))
-            link.add(to: .main, forMode: .common)
-            glideLink = link
-        }
+        startGlide(on: scrollView)
         // Going the other way stops the glide first, as on a Mac.
         if glideVelocity.x * dx < 0 { glideVelocity.x = 0 }
         if glideVelocity.y * dy < 0 { glideVelocity.y = 0 }
@@ -833,6 +1059,71 @@ final class BrowserViewController: UIViewController {
         glideVelocity.x = min(max(glideVelocity.x + dx * Self.glideRate, -limit), limit)
         glideVelocity.y = min(max(glideVelocity.y + dy * Self.glideRate, -limit), limit)
         return true
+    }
+
+    private func startGlide(on scrollView: UIScrollView) {
+        guard glideLink == nil || glideScrollView !== scrollView else { return }
+        stopGlide()
+        // The outline would hop from link to link as the page moves under the pointer; it
+        // comes back when the page stops.
+        hideTargetOutline()
+        glideScrollView = scrollView
+        glidePosition = scrollView.contentOffset
+        glideLastStep = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(stepGlide))
+        link.add(to: .main, forMode: .common)
+        glideLink = link
+    }
+
+    /// Moves the page (or the box under the pointer) along with the thumb, straight away.
+    private func drag(dy: CGFloat) {
+        if !scrollsInnerBox, let scrollView = activeWeb?.scrollView,
+           scrollView.contentSize.height > scrollView.bounds.height + 1 {
+            let maxY = scrollView.contentSize.height - scrollView.bounds.height
+            let current = scrollView.contentOffset.y
+            // Past either end the page gives way only a little, then springs back on release.
+            let beyond = current < 0 || current > maxY
+            let y = min(max(current + dy * (beyond ? 0.3 : 1), -150), maxY + 150)
+            scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: y), animated: false)
+            return
+        }
+        dragWithScript(dy: dy)
+    }
+
+    /// Lets the page carry on at `dy` points a second after the thumb lifts, slowing to a stop.
+    private func coast(dy velocity: CGFloat) {
+        let limit = Self.maxGlideSpeed
+        let speed = min(max(velocity, -limit), limit)
+        if !scrollsInnerBox, let scrollView = activeWeb?.scrollView,
+           scrollView.contentSize.height > scrollView.bounds.height + 1 {
+            // Always start, even without speed, so a page pulled past an end springs back.
+            startGlide(on: scrollView)
+            glideVelocity = CGPoint(x: 0, y: speed)
+            return
+        }
+        if abs(speed) > 30 {
+            glideWithScript(dx: 0, dy: speed / Self.glideRate)
+        } else {
+            scheduleHover(after: 0.1)
+        }
+    }
+
+    /// Scrolls a box inside the page through the page script, combining moves while one is on
+    /// its way so a busy page never gets a backlog.
+    private func dragWithScript(dy: CGFloat) {
+        pendingScriptDrag += dy
+        guard !scriptDragInFlight, pendingScriptDrag != 0, pageIsResponsive() else { return }
+        let amount = pendingScriptDrag
+        pendingScriptDrag = 0
+        scriptDragInFlight = true
+        let target = pagePoint(pointerPosition)
+        run(PageScripts.call("scroll", target.x, target.y, 0.0, amount, pageWidth, false)) { [weak self] _ in
+            guard let self else { return }
+            self.scriptDragInFlight = false
+            if self.pendingScriptDrag != 0 {
+                self.dragWithScript(dy: 0)
+            }
+        }
     }
 
     /// Moves the page one screen refresh along its glide, slowing it down; past either end, a
@@ -925,10 +1216,12 @@ final class BrowserViewController: UIViewController {
         switch gesture.state {
         case .began:
             panStart = (now, pointerPosition)
+            swipeKind = .undecided
             lastTranslation = .zero
             pendingMove = .zero
             swipeSpeed = 0
             hint.hide()
+            stopRestoring()
             showPointer()
             checkScroller()
         case .changed:
@@ -936,16 +1229,42 @@ final class BrowserViewController: UIViewController {
             let delta = CGPoint(x: translation.x - lastTranslation.x, y: translation.y - lastTranslation.y)
             lastTranslation = translation
             let velocity = gesture.velocity(in: view)
+            if swipeKind == .undecided {
+                let quickVertical = abs(velocity.y) > 1200 && abs(velocity.y) > abs(velocity.x) * 2
+                let quickSideways = abs(velocity.x) > 1800 && abs(velocity.x) > abs(velocity.y) * 3
+                let settled = glideLink == nil && (lastSwipeSwitchedTab || now - lastSwipeEnd > 0.5)
+                if quickVertical && !inTheater {
+                    swipeKind = .scroll
+                } else if quickSideways && settled && tabs.count > 1 && popup == nil {
+                    swipeKind = .tabFlick
+                    tabFlickStartVelocity = velocity
+                } else {
+                    swipeKind = .pointer
+                }
+                if swipeKind == .scroll {
+                    // Touching the page while it glides catches it, as on an iPhone.
+                    stopGlide()
+                    hideTargetOutline()
+                }
+            }
+            if swipeKind == .scroll {
+                // The page follows the thumb: swipe up to move further down the page.
+                drag(dy: -delta.y * dragGain)
+                return
+            }
             swipeSpeed = swipeSpeed * 0.8 + hypot(velocity.x, velocity.y) * 0.2
             // A steady speed, with a little extra reach on long, fast swipes.
             let gain = (0.17 + min(swipeSpeed / 9000, 0.13)) * pointerSpeed
             pendingMove.x += delta.x * gain
             pendingMove.y += delta.y * gain
-            // A fast up-or-down swipe is probably a flick to scroll: hold the pointer still for
-            // its first moment so it doesn't dart off. Anything slower moves it straight away.
-            if let start = panStart, now - start.time < 0.15,
-               abs(velocity.y) > 2000, abs(velocity.y) > abs(velocity.x) * 2 {
-                return
+            // While it could still be a flick to another tab the pointer waits; a swipe that
+            // keeps going is moving the pointer after all.
+            if swipeKind == .tabFlick {
+                guard let start = panStart, now - start.time > Self.tabFlickTime else { return }
+                swipeKind = .pointer
+                PageHealthLog.record("flick", url: nil, detail: String(
+                    format: "ignored: still going after %.2fs, start %.0f,%.0f",
+                    Self.tabFlickTime, tabFlickStartVelocity.x, tabFlickStartVelocity.y))
             }
             // Ignore sub-point twitches from a resting thumb; they still count once they add up.
             if hypot(pendingMove.x, pendingMove.y) >= 1 {
@@ -954,24 +1273,46 @@ final class BrowserViewController: UIViewController {
             }
         case .ended, .cancelled:
             let velocity = gesture.velocity(in: view)
-            if let start = panStart, now - start.time < 0.2, abs(velocity.y) > 3200, abs(velocity.y) > abs(velocity.x) * 2.5 {
-                // A quick, deliberate flick glides the page instead of moving the pointer. The
-                // page follows the thumb, as on an iPhone: flick up to move further down the
-                // page. At Normal speed each flick goes up to about 70% of a screen, more at
-                // Fast and less at Slow; flicking again adds to it.
+            let switchesTab = swipeKind == .tabFlick && isTabFlick(gesture, velocity: velocity, now: now)
+            if swipeKind == .scroll {
+                // Let go and the page coasts on at the thumb's speed; rest the thumb first and
+                // it stays where it is.
+                coast(dy: -velocity.y * dragGain)
+            } else if switchesTab {
+                // Flick left for the next tab, right for the one before.
                 pendingMove = .zero
-                let reach = view.bounds.height * 0.7 * flickScale
-                glide(dx: 0, dy: max(-reach, min(reach, -velocity.y * 0.16 * flickScale)))
+                flickToTab(velocity.x < 0 ? 1 : -1)
             } else if pendingMove != .zero {
-                // A short swipe that wasn't a flick: make the move that was held back.
                 movePointer(by: pendingMove)
                 pendingMove = .zero
             }
+            lastSwipeSwitchedTab = switchesTab
+            lastSwipeEnd = now
             panStart = nil
+            swipeKind = .undecided
             scheduleHide()
         default:
             break
         }
+    }
+
+    /// Whether a quick sideways swipe that has just ended was a flick to another tab: short,
+    /// fast to the end, and straight across a fair part of the clickpad, unlike nudging the
+    /// pointer or a sideways wobble while scrolling.
+    private func isTabFlick(_ gesture: UIPanGestureRecognizer, velocity: CGPoint, now: CFTimeInterval) -> Bool {
+        guard let start = panStart else { return false }
+        let elapsed = now - start.time
+        let travel = gesture.translation(in: view)
+        // Deliberate flicks on the TV ended at 4,100 to 9,900 points a second and travelled 750
+        // to 1,470 points in 0.12 to 0.2 seconds.
+        let flick = elapsed <= Self.tabFlickTime && abs(velocity.x) > 3500
+            && abs(travel.x) > max(600, abs(travel.y) * 3)
+        // Test-only for now: a record of near-flicks, to tune these numbers from real swipes.
+        PageHealthLog.record("flick", url: nil, detail: String(
+            format: "%@ start %.0f,%.0f end %.0f,%.0f travel %.0f,%.0f in %.2fs",
+            flick ? "switched" : "ignored", tabFlickStartVelocity.x, tabFlickStartVelocity.y,
+            velocity.x, velocity.y, travel.x, travel.y, elapsed))
+        return flick
     }
 
     private func movePointer(by delta: CGPoint) {
@@ -1041,7 +1382,7 @@ final class BrowserViewController: UIViewController {
 
     /// Notes how far down the page you are, so a page tvOS had to stop can come back there.
     private func rememberScrollPosition() {
-        guard let tab = currentTab, let y = tab.web?.scrollView?.contentOffset.y, y > 0 else { return }
+        guard let tab = currentTab, !tab.restoreScrollOnLoad, let y = tab.web?.scrollView?.contentOffset.y, y > 0 else { return }
         tab.scrollY = y
     }
 
@@ -1130,6 +1471,7 @@ final class BrowserViewController: UIViewController {
 
     private func showToolbar() {
         guard !toolbarVisible, web != nil else { return }
+        captureCover()
         refreshToolbar()
         toolbarVisible = true
         canvas.focusable = false
@@ -1192,8 +1534,7 @@ final class BrowserViewController: UIViewController {
         case .editAddress:
             hideToolbar()
             let current = web.url?.host ?? ""
-            let entry = TextEntryViewController(prompt: current.isEmpty ? "Search or enter website" : "Search or enter website (now \(current))",
-                                                text: "", inputType: "search") { [weak self] text in
+            let entry = AddressSearchViewController(library: library, prompt: current.isEmpty ? "Search or enter website" : "Search or enter website (now \(current))") { [weak self] text in
                 guard let self, let text, let url = URLInput.resolve(text) else { return }
                 self.leavePage { [weak self] in self?.load(url) }
             }
@@ -1361,11 +1702,14 @@ extension BrowserViewController {
             case "newTab": perform(.newTab)
             case "closeTab": perform(.closeTab)
             case "nextTab": perform(.selectTab((currentTabIndex + 1) % max(1, tabs.count)))
+            case "firstTab": perform(.selectTab(0))
+            case "flickNext": flickToTab(1)
+            case "flickPrevious": flickToTab(-1)
             case "unloadOthers": memoryIsLow()
             case "tabs":
                 return reply(tabs.enumerated().map { index, tab in
-                    "\(index == currentTabIndex ? "*" : " ")\(index): \(tab.web == nil ? "unloaded" : "loaded") \(tab.url?.host ?? "-") y=\(Int(tab.web?.scrollView?.contentOffset.y ?? tab.scrollY))"
-                }.joined(separator: " | "))
+                    "\(index == currentTabIndex ? "*" : " ")\(index): \(tab.web == nil ? "unloaded" : "loaded") \(tab.url?.host ?? "-") y=\(Int(tab.web?.scrollView?.contentOffset.y ?? tab.scrollY)) cover=\(tab.cover?.count ?? 0) state=\(tab.savedState?.count ?? 0) media=\(tab.mediaSeen) theater=\(tab.inTheater) back=\(tab.web?.canGoBack ?? false) video=\(tab.videoTime.map { Int($0) } ?? -1) pageMB=\(tab.web.map { $0.pageMemoryFootprint / 1_048_576 } ?? 0)"
+                }.joined(separator: " | ") + " | covered=\(coverView.superview != nil) nowTheater=\(inTheater) nowMedia=\(mediaSeen)")
             case "zoomIn": perform(.zoomIn)
             case "zoomOut": perform(.zoomOut)
             default: break
@@ -1379,6 +1723,9 @@ extension BrowserViewController {
         }
         if command["captions"] != nil {
             return reply((presentedViewController as? NativePlayerViewController)?.captionStatus ?? "no player open")
+        }
+        if let action = command["subtitles"] as? String {
+            return reply((presentedViewController as? NativePlayerViewController)?.subtitlesDebug(action) ?? "no player open")
         }
         if command["playerStats"] != nil {
             let player = presentedViewController as? NativePlayerViewController
@@ -1402,6 +1749,26 @@ extension BrowserViewController {
                 return reply(file.path)
             }
             return reply(stats?.debugText() ?? "no player open")
+        }
+        if let distance = command["drag"] as? Double {
+            // Test-only: a scroll swipe of `distance` points in ten steps, then a coast.
+            for step in 0..<10 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(step) / 60) { self.drag(dy: CGFloat(distance) / 10) }
+            }
+            let speed = CGFloat(command["coast"] as? Double ?? 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0 / 60) { self.coast(dy: speed) }
+            return reply("dragged")
+        }
+        if let text = command["searchText"] as? String {
+            (presentedViewController as? AddressSearchViewController)?.debugSetText(text)
+            return reply(presentedViewController is AddressSearchViewController ? "set" : "no address bar open")
+        }
+        if command["suggestions"] != nil {
+            return reply((presentedViewController as? AddressSearchViewController)?.debugRows.joined(separator: " | ") ?? "no address bar open")
+        }
+        if let index = command["pick"] as? Int {
+            (presentedViewController as? AddressSearchViewController)?.debugPick(index)
+            return reply("picked \(index)")
         }
         if let letter = command["keypress"] as? String {
             (presentedViewController as? TextEntryViewController)?.simulateKeyPress(letter)
@@ -1431,15 +1798,13 @@ extension BrowserViewController: LanternWebViewDelegate {
             if webView === popup {
                 updatePopupTitle()
             } else if let tab = tab(for: webView) {
-                tab.url = webView.url ?? tab.url
-                tab.title = webView.title ?? tab.title
+                noteAddress(of: tab, from: webView)
                 publishTabs()
             }
             return
         }
         if let tab = currentTab {
-            tab.url = webView.url ?? tab.url
-            tab.title = webView.title ?? tab.title
+            noteAddress(of: tab, from: webView)
         }
         let loading = webView.isLoading
         progressBar.setProgress(Float(webView.estimatedProgress), animated: true)
@@ -1479,14 +1844,9 @@ extension BrowserViewController: LanternWebViewDelegate {
         // Lantern's own notices (like a blocked site's) aren't pages to remember.
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
         // A tab that was unloaded comes back where you were.
-        if let tab = currentTab, tab.restoreScrollOnLoad {
-            tab.restoreScrollOnLoad = false
-            let y = tab.scrollY
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                guard let scrollView = webView.scrollView else { return }
-                let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-                scrollView.setContentOffset(CGPoint(x: 0, y: min(y, maxY)), animated: false)
-            }
+        if let tab = currentTab {
+            returnToVideo(of: tab, in: webView)
+            if tab.restoreScrollOnLoad { restoreScroll(of: tab, in: webView) }
         }
         publishTabs()
         run(PageScripts.call("info"), in: webView) { [weak self] result in
@@ -1502,6 +1862,13 @@ extension BrowserViewController: LanternWebViewDelegate {
         }
     }
 
+    func webViewDidDrawPage(_ webView: LanternWebView) {
+        // A returning tab can usually go back to where you were well before it finishes loading.
+        guard webView === web, let tab = currentTab else { return }
+        returnToVideo(of: tab, in: webView)
+        if tab.restoreScrollOnLoad { restoreScroll(of: tab, in: webView) }
+    }
+
     func webViewContentProcessDidTerminate(_ webView: LanternWebView) {
         if webView === popup {
             closePopup()
@@ -1512,6 +1879,9 @@ extension BrowserViewController: LanternWebViewDelegate {
             unload(tab)
             return
         }
+        // On the TV, a page tvOS stops for lack of memory is reported as a crash. Free everything
+        // else before it reloads.
+        memoryIsLow()
         let reasons = [0: "too much memory", 1: "too much CPU", 2: "stopped by the app", 3: "crashed"]
         let reason = reasons[webView.lastStopReason] ?? "no reason given"
         PageHealthLog.record("stopped", url: webView.url ?? currentTab?.url, detail: reason)

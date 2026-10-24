@@ -8,6 +8,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
         window.rootViewController = RootViewController()
+        // Testing from the Mac: `-LanternAppearance light` (or dark) forces the look, since the
+        // simulator can't switch it.
+        switch UserDefaults.standard.string(forKey: "LanternAppearance") {
+        case "light": window.overrideUserInterfaceStyle = .light
+        case "dark": window.overrideUserInterfaceStyle = .dark
+        default: break
+        }
         window.makeKeyAndVisible()
         self.window = window
         return true
@@ -47,7 +54,7 @@ final class RootViewController: UIViewController {
         }
         router.askForAddress = { [weak self] in
             guard let self else { return }
-            let entry = TextEntryViewController(prompt: "Search or enter website", text: "", inputType: "search") { [weak self] text in
+            let entry = AddressSearchViewController(library: self.library, prompt: "Search or enter website") { [weak self] text in
                 if let text { self?.router.open(text: text) }
             }
             self.present(entry, animated: true)
@@ -59,6 +66,11 @@ final class RootViewController: UIViewController {
         testServer.onOpen = { [weak self] url in self?.open(url) }
         testServer.onCommand = { [weak self] command, reply in
             guard let self else { return reply(nil) }
+            if command["resume"] != nil {
+                // The home screen's Continue tile.
+                self.router.resume()
+                return reply("resumed")
+            }
             self.browser.debug(command, reply: reply)
         }
         testServer.start()

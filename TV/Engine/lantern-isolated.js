@@ -662,9 +662,22 @@
       page: location.href,
       agent: navigator.userAgent,
       captions: captionsOf(video),
+      titles: titlesOf(video),
     });
     video.pause();
     return true;
+  }
+
+  /// What this frame calls the video, most specific first, for finding subtitles for it.
+  function titlesOf(video) {
+    const meta = (name) => {
+      const el = document.querySelector(`meta[property="${name}"], meta[name="${name}"]`);
+      return el ? el.getAttribute('content') || '' : '';
+    };
+    return [video.getAttribute('title'), meta('og:title'), meta('twitter:title'), document.title]
+      .map((t) => (t || '').trim())
+      .filter((t, i, all) => t && all.indexOf(t) === i)
+      .slice(0, 4);
   }
 
   /// The captions on screen for this video, so Apple's player can keep showing them: the
@@ -701,6 +714,56 @@
       return;
     }
     for (const frame of frames()) send(frame.contentWindow, { t: 'resumeAt', seconds });
+  }
+
+  // ---- Leaving a tab, and coming back after it was unloaded ----
+
+  /// Pauses everything playing and returns how far into the video you were, so a tab that
+  /// gets unloaded can come back there. Live streams and videos barely started aren't worth it.
+  function leaveTab() {
+    // The video you were watching; sites like YouTube start it muted and small, which
+    // doesn't count as activeMedia, so the biggest video will do.
+    const video = activeMedia instanceof HTMLVideoElement && activeMedia.isConnected ? activeMedia : largestVideo();
+    controlMedia('pause', 0);
+    for (const media of document.querySelectorAll('video, audio')) media.pause();
+    if (!video || !Number.isFinite(video.duration) || video.currentTime < 5) return null;
+    return video.currentTime;
+  }
+
+  function largestVideo() {
+    let best = null;
+    let bestArea = innerWidth * innerHeight * 0.1;
+    for (const video of document.querySelectorAll('video')) {
+      const area = visibleArea(video);
+      if (area > bestArea) { best = video; bestArea = area; }
+    }
+    return best;
+  }
+
+  /// Puts a tab's video back where you were, paused as you left it. Players are often
+  /// built a while after the page loads, so this keeps looking for a while, and gives up as
+  /// soon as you do something yourself.
+  function returnToVideo(seconds) {
+    const started = Date.now();
+    const attempt = () => {
+      if (lastUserAction > started || Date.now() - started > 15000) return;
+      const video = largestVideo();
+      if (!video || video.readyState < 1 || !Number.isFinite(video.duration) || video.duration < seconds) {
+        setTimeout(attempt, 300);
+        return;
+      }
+      // A page still loaded may have kept its place; only a video started over is moved.
+      if (Math.abs(video.currentTime - seconds) > 2) video.currentTime = seconds;
+      video.pause();
+      // So Play/Pause on the remote picks up from here.
+      activeMedia = video;
+      post({ type: 'media', playing: false });
+      // Players that start themselves once they're ready are stopped again for a moment.
+      const hold = () => { if (lastUserAction <= started) video.pause(); };
+      video.addEventListener('play', hold);
+      setTimeout(() => video.removeEventListener('play', hold), 3000);
+    };
+    attempt();
   }
 
   // Fullscreen requests from the page itself (see lantern-page.js).
@@ -987,6 +1050,8 @@
       theater: () => enterTheater(null),
       fullScreen: () => fullScreen(null),
       resumeAt,
+      leaveTab,
+      returnToVideo,
       exitTheater: () => exitTheater(),
       info: () => ({ icon: bestIcon(), theater: !!stage }),
     };

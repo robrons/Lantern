@@ -19,6 +19,7 @@ final class TextEntryViewController: UIViewController, UITextFieldDelegate {
     /// How the text arrived, kept for the log when the keyboard closes.
     private var biggestChunk = 0
     private var heardRecordingEnd = false
+    private var recordingEnded = Date.distantPast
 
     init(prompt: String, text: String, inputType: String, completion: @escaping (String?) -> Void) {
         self.prompt = prompt
@@ -36,12 +37,13 @@ final class TextEntryViewController: UIViewController, UITextFieldDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor.black.withAlphaComponent(0.7)
+        // Follows the TV's light or dark look, so Apple's keyboard letters stay readable.
+        view.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor.black.withAlphaComponent(0.7) : UIColor.white.withAlphaComponent(0.7) }
 
         let title = UILabel()
         title.text = prompt.isEmpty ? "Enter Text" : prompt
         title.font = .preferredFont(forTextStyle: .title2)
-        title.textColor = .white
+        title.textColor = .label
         title.textAlignment = .center
         title.numberOfLines = 2
 
@@ -53,7 +55,7 @@ final class TextEntryViewController: UIViewController, UITextFieldDelegate {
         field.onRecordingEnded = { [weak self] in
             self?.heardRecordingEnd = true
             self?.dictated = true
-            self?.lastChange = Date()
+            self?.recordingEnded = Date()
         }
         field.isSecureTextEntry = inputType == "password"
         field.autocorrectionType = .no
@@ -69,7 +71,7 @@ final class TextEntryViewController: UIViewController, UITextFieldDelegate {
         let tip = UILabel()
         tip.text = "Hold the mic button and speak; Lantern finishes when you\u{2019}re done. Or type, then press Back to keep it. You can also type on your iPhone."
         tip.font = .preferredFont(forTextStyle: .footnote)
-        tip.textColor = UIColor.white.withAlphaComponent(0.6)
+        tip.textColor = .secondaryLabel
         tip.textAlignment = .center
         tip.numberOfLines = 2
 
@@ -114,12 +116,15 @@ final class TextEntryViewController: UIViewController, UITextFieldDelegate {
         }
     }
 
-    /// Once dictation has been seen, finish when the text has settled, so there's no trip to
-    /// the Done button.
+    /// Finish once the mic has been let go of and the words have settled, so there's no trip to
+    /// the Done button. Dictated words arrive in bursts while the mic is held, so finishing on
+    /// a pause alone cut sentences short; without the mic signal (words sent from an iPhone,
+    /// say) wait much longer before giving up on more.
     private func finishAfterDictation() {
-        guard dictated, !finished, field.markedTextRange == nil,
-              !(field.text ?? "").isEmpty, Date().timeIntervalSince(lastChange) >= 1.1
-        else { return }
+        guard dictated, !finished, field.markedTextRange == nil, !(field.text ?? "").isEmpty else { return }
+        let settledFor = Date().timeIntervalSince(lastChange)
+        let waitedLongEnough = heardRecordingEnd ? settledFor >= 0.8 : settledFor >= 4
+        guard waitedLongEnough, Date().timeIntervalSince(recordingEnded) >= 0.8 else { return }
         finish(with: field.text ?? "", how: "after dictation")
     }
 

@@ -6,3 +6,6 @@ build/
 
 # macOS
 .DS_Store
+
+# OpenSubtitles API key (see README)
+TV/opensubtitles.json

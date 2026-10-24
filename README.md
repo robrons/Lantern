@@ -13,8 +13,10 @@ tvOS ships Safari's web engine but doesn't let apps use it. Web loads it anyway 
 - **Pointer for the Siri Remote.** Swipe to move a smooth, steady pointer. A tvOS-style outline shows what a click will select, and clicks land on the nearest link or button, so you don't need pinpoint aim. Choose Slow, Normal or Fast pointer speed.
 - **Full-screen video in Apple's player.** Hold Play/Pause (or use a site's own full-screen button) and the video opens in AVKit's player: true full screen, audio in sync, click to pause, swipe to scrub.
 - **Works with embedded players.** Clicks, typing and full screen reach video players inside frames from other sites.
-- **Typing.** Clicking a text field opens the tvOS keyboard, so typing from your iPhone and dictation work as usual. After you dictate, the keyboard closes and submits by itself, with no trip to the Done button.
-- **Tabs.** Up to three tabs. Tabs you leave are paused, then unloaded after a while (or straight away if the TV runs low on memory) and reloaded where you left off.
+- **Subtitles for any video.** In full screen, the Subtitles button in the player's controls lists subtitles from OpenSubtitles.com for whatever is playing, worked out from the video's file name, its tags and the page title. Ones made from the exact same video file come first and are already in step. Pick one and it shows straight away; Timing nudges it earlier or later while the video plays. Each video remembers its subtitles and timing. Needs a free API key (see [Subtitles](#subtitles)).
+- **Address bar with suggestions.** Apple's keyboard sits along the top, so dictation from the remote and typing from your iPhone work as usual, and suggestions fill the screen below as you type or speak: your own sites first, then Google's completions. Two or three letters and a pick usually does it. After you dictate, the search goes by itself after a moment unless you move down to pick something else.
+- **Typing on pages.** Clicking a text field on a page opens the tvOS keyboard; after you dictate, it finishes by itself once you let go of the mic.
+- **Tabs.** Up to five tabs; flick left or right to switch. Only the tab on screen is loaded, so tabs never add up in memory. Coming back to a tab shows how you left it at once while it reloads underneath, with its Back history, scroll position, typed text and video position restored.
 - **Sign-in windows, without ad pop-ups.** "Sign in with Google" and similar windows open over the page and stay connected to it, so sign-ins complete and the window closes itself. Other windows opened by scripts are blocked, and requests to common ad and pop-under networks are blocked by WebKit content rules, including redirects that try to jump to an ad page.
 - **Home screen.** Favorites, recently visited sites with page snapshots, a Continue tile, and full history.
 - **Per-site settings.** Each site remembers its zoom and whether to show the desktop or mobile version. YouTube and LinkedIn default to mobile, which the TV handles better.
@@ -28,6 +30,7 @@ tvOS ships Safari's web engine but doesn't let apps use it. Web loads it anyway 
 | --- | --- |
 | Swipe | Move the pointer |
 | Flick up or down | Scroll; the page follows your thumb, as on an iPhone, and glides to a stop |
+| Flick left or right | Next or previous tab; a video playing in the tab you leave is paused, and is waiting where you left it when you come back |
 | Click | Select what's outlined |
 | Hold the click | Open the menu: tabs, address bar, back/forward, favorite, full screen, site version, zoom, pointer speed |
 | Click the top or bottom of the clickpad | Scroll a quarter of a screen |
@@ -44,6 +47,20 @@ Requirements: Xcode 26 or later, and an Apple TV on tvOS 26 or later paired with
 3. Choose your Apple TV as the run destination and press Run.
 
 With a free Apple developer account, apps you install yourself stop opening after 7 days; run it from Xcode again to renew.
+
+### Subtitles
+
+Finding subtitles uses the [OpenSubtitles.com API](https://www.opensubtitles.com/en/consumers), which needs a free key:
+
+1. Sign in at opensubtitles.com, open API Consumers and add one. Any name works.
+2. Create `TV/opensubtitles.json` (git leaves it out) with the key:
+
+   ```json
+   { "apiKey": "your key" }
+   ```
+
+   Without signing in, OpenSubtitles allows about 5 subtitle downloads a day per internet connection. Add `"username"` and `"password"` for your OpenSubtitles account to raise that to your account's allowance (more for a free account, up to 1,000 for VIP). Searching doesn't count, only downloads, and subtitles you've downloaded before don't count again. The player says when you're down to your last two.
+3. Build and run as usual.
 
 ## How it works
 

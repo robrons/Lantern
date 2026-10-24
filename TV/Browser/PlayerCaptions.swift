@@ -37,6 +37,20 @@ final class CaptionOverlay: UIView {
     private var cues: [NativePlayerViewController.Captions.Cue] = []
     private var timeObserver: Any?
     private weak var player: AVPlayer?
+    /// Seconds to show each line later (or, below zero, earlier), for subtitles that are out
+    /// of step with this copy of the video.
+    var offset: Double = 0 {
+        didSet { refresh() }
+    }
+    /// How much to stretch the lines' timeline, for subtitles made for a faster or slower release.
+    var scale: Double = 1 {
+        didSet { refresh() }
+    }
+    private func refresh() {
+        if isShowing, let player { show(at: player.currentTime().seconds) }
+    }
+    /// Whether there are lines to draw.
+    var isShowing: Bool { timeObserver != nil }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -75,12 +89,14 @@ final class CaptionOverlay: UIView {
     func stop() {
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        label.isHidden = true
     }
 
     /// Test-only: what's on screen now.
     var currentText: String { label.isHidden ? "" : (label.text ?? "") }
 
-    private func show(at seconds: Double) {
+    private func show(at time: Double) {
+        let seconds = (time - offset) / scale
         let text = cues.filter { $0.start <= seconds && seconds < $0.end }
             .map { Self.plainText($0.text) }
             .joined(separator: "\n")
@@ -88,19 +104,21 @@ final class CaptionOverlay: UIView {
         if label.text != text { label.text = text }
     }
 
-    /// Caption text without WebVTT's styling tags (<i>, <c.yellow>, <v Speaker>...).
+    /// Caption text without WebVTT and SRT styling tags (<i>, <c.yellow>, <v Speaker>, {\an8}...).
     private static func plainText(_ text: String) -> String {
         text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\{\\\\[^}]*\\}", with: "", options: .regularExpression)
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&nbsp;", with: " ")
     }
 
-    /// Reads a WebVTT caption file.
+    /// Reads a WebVTT or SRT caption file.
     static func parse(webVTT: String) -> [NativePlayerViewController.Captions.Cue] {
         var cues: [NativePlayerViewController.Captions.Cue] = []
-        let blocks = webVTT.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n")
+        let blocks = webVTT.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: "\n\n")
         for block in blocks {
             let lines = block.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             guard let timing = lines.firstIndex(where: { $0.contains("-->") }) else { continue }

@@ -51,16 +51,24 @@ struct BrowserToolbar: View {
                                 .frame(maxWidth: 380)
                         }
                     }
-                    Button {
-                        model.perform(.newTab)
-                    } label: {
-                        Label("New Tab", systemImage: "plus")
-                            .font(.callout)
-                            .fixedSize()
+                    // With four or five tabs, these two go down to icons to leave room for titles.
+                    if model.tabTitles.count >= 4 {
+                        iconButton("plus", "New Tab", .newTab)
+                            .disabled(!model.canAddTab)
+                        Spacer(minLength: 0)
+                        iconButton("xmark.square", "Close Tab", .closeTab)
+                    } else {
+                        Button {
+                            model.perform(.newTab)
+                        } label: {
+                            Label("New Tab", systemImage: "plus")
+                                .font(.callout)
+                                .fixedSize()
+                        }
+                        .disabled(!model.canAddTab)
+                        Spacer(minLength: 0)
+                        labelButton("Close Tab", "xmark.square", .closeTab)
                     }
-                    .disabled(!model.canAddTab)
-                    Spacer(minLength: 0)
-                    labelButton("Close Tab", "xmark.square", .closeTab)
                 }
 
                 // Getting around.

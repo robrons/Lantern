@@ -11,6 +11,12 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 static NSString * const LanternMessageHandlerName = @"lantern";
 static void *LanternKVOContext = &LanternKVOContext;
 
+// Rendering milestones the engine can report (_WKRenderingProgressEvents in WebKit's private
+// headers): a page brought back from saved state has drawn most of what it showed before, and
+// any page's first meaningful paint.
+static const NSUInteger LanternRestoredMostOfPage = 1 << 3;
+static const NSUInteger LanternFirstMeaningfulPaint = 1 << 8;
+
 #pragma mark - Runtime helpers
 
 static id LanternGet(id object, NSString *selectorName) {
@@ -116,6 +122,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
 - (void)bridgeLoadRequest:(NSURLRequest *)request;
 - (void)bridgeContentProcessTerminated;
 - (void)bridgeContentProcessTerminatedWithReason:(NSInteger)reason;
+- (void)bridgeRenderingProgressDidChange:(NSUInteger)events;
 - (void)bridgeDidClose;
 - (UIView *)engineView;
 - (instancetype)initPopupWithFrame:(CGRect)frame configuration:(id)configuration opener:(LanternWebView *)opener NS_DESIGNATED_INITIALIZER;
@@ -173,6 +180,10 @@ static NSMapTable *LanternOwnersByEngine(void) {
 // The engine prefers this version when present, and says why the page's process stopped.
 - (void)_webView:(id)webView webContentProcessDidTerminateWithReason:(NSInteger)reason {
     [self.owner bridgeContentProcessTerminatedWithReason:reason];
+}
+
+- (void)_webView:(id)webView renderingProgressDidChange:(NSUInteger)events {
+    [self.owner bridgeRenderingProgressDidChange:events];
 }
 
 - (void)webView:(id)webView
@@ -291,6 +302,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
     id _userContent;
     BOOL _rulesPending;
     NSURLRequest *_pendingRequest;
+    NSData *_pendingState;
 }
 
 + (NSArray<NSString *> *)observedKeys {
@@ -454,6 +466,8 @@ static NSMapTable *LanternOwnersByEngine(void) {
     LanternSetObject(engine, @"setNavigationDelegate:", _bridge);
     LanternSetObject(engine, @"setUIDelegate:", _bridge);
     LanternSetBool(engine, @"setInspectable:", YES);
+    LanternSetInteger(engine, @"_setObservedRenderingProgressEvents:",
+                      (NSInteger)(LanternRestoredMostOfPage | LanternFirstMeaningfulPaint));
 
     UIScrollView *scrollView = LanternGet(engine, @"scrollView");
     scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
@@ -584,7 +598,16 @@ static NSMapTable *LanternOwnersByEngine(void) {
 
 #pragma mark Navigation
 
+/// The last rules compiled, kept so later pages (like an unloaded tab coming back) get them
+/// straight away instead of waiting for them to compile again.
+static id LanternCompiledRules;
+static NSString *LanternCompiledRulesSource;
+
 - (void)installContentRules:(NSString *)encodedRules {
+    if (LanternCompiledRules != nil && [LanternCompiledRulesSource isEqualToString:encodedRules] && _userContent != nil) {
+        LanternSetObject(_userContent, @"addContentRuleList:", LanternCompiledRules);
+        return;
+    }
     id store = LanternGet(NSClassFromString(@"WKContentRuleListStore"), @"defaultStore");
     SEL compile = NSSelectorFromString(@"compileContentRuleListForIdentifier:encodedContentRuleList:completionHandler:");
     if (store == nil || ![store respondsToSelector:compile] || _userContent == nil) {
@@ -592,8 +615,13 @@ static NSMapTable *LanternOwnersByEngine(void) {
     }
     _rulesPending = YES;
     __weak LanternWebView *weakSelf = self;
+    NSString *source = [encodedRules copy];
     void (^handler)(id, NSError *) = ^(id list, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (list != nil) {
+                LanternCompiledRules = list;
+                LanternCompiledRulesSource = source;
+            }
             [weakSelf finishInstallingRules:list error:error];
         });
     };
@@ -615,10 +643,43 @@ static NSMapTable *LanternOwnersByEngine(void) {
         return;
     }
     _rulesPending = NO;
-    if (_pendingRequest != nil) {
+    if (_pendingState != nil) {
+        NSData *state = _pendingState;
+        _pendingState = nil;
+        [self applySavedState:state];
+    } else if (_pendingRequest != nil) {
         NSURLRequest *request = _pendingRequest;
         _pendingRequest = nil;
         [self bridgeLoadRequest:request];
+    }
+}
+
+- (NSData *)savedState {
+    id state = LanternGet(_engine, @"interactionState") ?: LanternGet(_engine, @"_sessionStateData");
+    return [state isKindOfClass:NSData.class] ? state : nil;
+}
+
+- (BOOL)restoreSavedState:(NSData *)state {
+    BOOL canRestore = [_engine respondsToSelector:NSSelectorFromString(@"setInteractionState:")]
+        || [_engine respondsToSelector:NSSelectorFromString(@"_restoreFromSessionStateData:")];
+    if (!canRestore || state.length == 0) {
+        return NO;
+    }
+    if (_rulesPending) {
+        _pendingState = state;
+        _pendingRequest = nil;
+        return YES;
+    }
+    [self applySavedState:state];
+    return YES;
+}
+
+- (void)applySavedState:(NSData *)state {
+    for (NSString *name in @[@"setInteractionState:", @"_restoreFromSessionStateData:"]) {
+        if ([_engine respondsToSelector:NSSelectorFromString(name)]) {
+            LanternSetObject(_engine, name, state);
+            return;
+        }
     }
 }
 
@@ -723,6 +784,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
 - (void)bridgeLoadRequest:(NSURLRequest *)request {
     if (_rulesPending) {
         _pendingRequest = request;
+        _pendingState = nil;
         return;
     }
     LanternSetObject(_engine, @"loadRequest:", request);
@@ -738,6 +800,13 @@ static NSMapTable *LanternOwnersByEngine(void) {
     _lastStopReason = reason;
     [self bridgeContentProcessTerminated];
     _lastStopReason = -1;
+}
+
+- (void)bridgeRenderingProgressDidChange:(NSUInteger)events {
+    if ((events & (LanternRestoredMostOfPage | LanternFirstMeaningfulPaint)) != 0
+        && [self.delegate respondsToSelector:@selector(webViewDidDrawPage:)]) {
+        [self.delegate webViewDidDrawPage:self];
+    }
 }
 
 - (uint64_t)pageMemoryFootprint {

@@ -31,7 +31,7 @@ final class PlaybackStatsViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
         title = "Stats"
         // Three short columns, so everything fits in the panel without scrolling.
-        preferredContentSize = CGSize(width: 0, height: 360)
+        preferredContentSize = CGSize(width: 0, height: 440)
         // Runs for as long as the player is open, for the pinned copy.
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
         refresh()
@@ -88,7 +88,8 @@ final class PlaybackStatsViewController: UIViewController {
     private func refresh() {
         guard let item = player?.currentItem else { return }
         loadStreamDetails(for: item)
-        let log = item.accessLog()?.events.last
+        let events = item.accessLog()?.events ?? []
+        let log = events.last
         let variant = currentVariant(bitrate: log?.indicatedBitrate)
         let videoFormat = format(of: .video, in: item)
         let audioFormat = format(of: .audio, in: item)
@@ -98,10 +99,18 @@ final class PlaybackStatsViewController: UIViewController {
         if size.width > 0 {
             video.append(("Resolution", "\(Int(size.width))×\(Int(size.height)) (\(Self.resolutionName(size)))"))
         }
-        let frameRate = item.tracks.first { $0.assetTrack?.mediaType == .video }?.currentVideoFrameRate
-            ?? variant?.videoAttributes?.nominalFrameRate.map(Float.init)
+        // Whether a sharper version exists, so a soft picture can be put down to the
+        // connection rather than the video.
+        let sizes = variants.compactMap { $0.videoAttributes?.presentationSize }.filter { $0.width > 0 }
+        if sizes.count > 1, let best = sizes.max(by: { min($0.width, $0.height) < min($1.width, $1.height) }) {
+            let name = Self.resolutionName(best)
+            video.append(("Best available", size.width > 0 && Self.resolutionName(size) == name ? "\(name) (playing)" : name))
+        }
+        // The stream's declared rate is exact; the measured one wanders a little.
+        let frameRate = variant?.videoAttributes?.nominalFrameRate.map(Float.init)
+            ?? item.tracks.first { $0.assetTrack?.mediaType == .video }?.currentVideoFrameRate
         if let frameRate, frameRate > 0 {
-            video.append(("Frame rate", String(format: "%.3g fps", frameRate)))
+            video.append(("Frame rate", "\(Self.frameRate(frameRate)) fps"))
         }
         let codecs = videoFormat.map { [CMFormatDescriptionGetMediaSubType($0)] }
             ?? variant?.videoAttributes?.codecTypes ?? []
@@ -125,9 +134,15 @@ final class PlaybackStatsViewController: UIViewController {
             if log.observedBitrate > 0 {
                 stream.append(("Connection", Self.bitrate(log.observedBitrate)))
             }
-            stream.append(("Dropped frames", "\(max(0, log.numberOfDroppedVideoFrames))"))
-            if log.numberOfStalls > 0 {
-                stream.append(("Stalls", "\(log.numberOfStalls)"))
+            // Each log entry covers one stretch at one quality, so the totals add them all up.
+            stream.append(("Dropped frames", "\(events.reduce(0) { $0 + max(0, $1.numberOfDroppedVideoFrames) })"))
+            let stalls = events.reduce(0) { $0 + max(0, $1.numberOfStalls) }
+            if stalls > 0 {
+                stream.append(("Stalls", "\(stalls)"))
+            }
+            if variants.count > 1 {
+                let changes = zip(events, events.dropFirst()).filter { $0.indicatedBitrate != $1.indicatedBitrate }.count
+                stream.append(("Quality changes", "\(changes)"))
             }
         }
         if let buffered = Self.bufferedAhead(item) {
@@ -140,9 +155,10 @@ final class PlaybackStatsViewController: UIViewController {
         if let audioCodec {
             audio.append(("Format", Self.audioCodecName(audioCodec)))
         }
-        let channels = audioFormat.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame }
-            .map(Int.init) ?? audioChannelsFromStream
-        if let channels, channels > 0 {
+        // The decoded track only reports Atmos's 5.1 bed; the stream says it carries objects.
+        let decodedChannels = audioFormat.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame }
+            .map(Int.init)
+        if let channels = [decodedChannels, audioChannelsFromStream].compactMap({ $0 }).max(), channels > 0 {
             audio.append(("Channels", Self.channelName(channels)))
         }
         if let sampleRate = audioFormat.flatMap({ CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate }),
@@ -155,14 +171,22 @@ final class PlaybackStatsViewController: UIViewController {
             audio.append(("Output", outputs.joined(separator: ", ")))
         }
         audio.append(("Output channels", "\(session.outputNumberOfChannels) of \(session.maximumOutputNumberOfChannels)"))
-        audio.append(("TV HDR", AVPlayer.eligibleForHDRPlayback ? "On" : "Off (SDR)"))
+        if let mode = Self.renderingModeName(session.renderingMode) {
+            audio.append(("Sound mode", mode))
+        }
+        // Whether the TV can show HDR at all, not whether it's in HDR right now.
+        audio.append(("HDR support", AVPlayer.eligibleForHDRPlayback ? "Yes" : "No"))
+        // Off means the TV stays in one mode, so 24 fps films judder and HDR is mapped to SDR.
+        if let display = overlay.window?.avDisplayManager {
+            audio.append(("Match content", display.isDisplayCriteriaMatchingEnabled ? "On" : "Off"))
+        }
 
         overlay.isHidden = !isPinned
         if isPinned {
             overlay.show([
-                video.filter { $0.0 != "From" }.map(\.1).joined(separator: " · "),
-                stream.filter { $0.0 != "Type" }.map { "\($0.0) \($0.1)" }.joined(separator: " · "),
-                audio.filter { !$0.0.hasPrefix("Output channels") && $0.0 != "TV HDR" }.map(\.1).joined(separator: " · "),
+                video.filter { !["From", "Best available"].contains($0.0) }.map(\.1).joined(separator: " · "),
+                stream.filter { !["Type", "Quality changes"].contains($0.0) }.map { "\($0.0) \($0.1)" }.joined(separator: " · "),
+                audio.filter { ["Format", "Channels", "Sample rate", "Output", "Sound mode"].contains($0.0) }.map(\.1).joined(separator: " · "),
             ])
         }
         guard isViewLoaded else { return }
@@ -328,6 +352,28 @@ final class PlaybackStatsViewController: UIViewController {
         case 8: "7.1 surround"
         case 16: "Atmos (object audio)"
         default: "\(channels) channels"
+        }
+    }
+
+    /// The nearest standard rate, keeping 23.976 and 29.97 apart from 24 and 30.
+    private static func frameRate(_ rate: Float) -> String {
+        let standard: [Float] = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120]
+        guard let nearest = standard.min(by: { abs($0 - rate) < abs($1 - rate) }),
+              abs(nearest - rate) / nearest < 0.02 else { return String(format: "%.1f", rate) }
+        var text = String(format: "%.3f", nearest)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text
+    }
+
+    private static func renderingModeName(_ mode: AVAudioSession.RenderingMode) -> String? {
+        switch mode {
+        case .monoStereo: "Stereo"
+        case .surround: "Surround"
+        case .spatialAudio: "Spatial Audio"
+        case .dolbyAudio: "Dolby Audio"
+        case .dolbyAtmos: "Dolby Atmos"
+        default: nil
         }
     }
 
