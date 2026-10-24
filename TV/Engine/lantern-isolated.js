@@ -712,12 +712,28 @@
 
   // ---- Scrolling ----
 
+  /// How far a box scrolls each way. Usually from 0 to the overflow, but a box that starts at
+  /// its end, like a chat laid out bottom-up (column-reverse) or a right-to-left row, scrolls
+  /// from minus the overflow to 0.
+  function scrollRange(el, style = getComputedStyle(el)) {
+    const overflowX = Math.max(0, el.scrollWidth - el.clientWidth);
+    const overflowY = Math.max(0, el.scrollHeight - el.clientHeight);
+    const flex = /flex/.test(style.display);
+    const reversedY = flex && style.flexDirection === 'column-reverse';
+    const reversedX = (style.direction === 'rtl') !== (flex && style.flexDirection === 'row-reverse');
+    return {
+      minX: reversedX ? -overflowX : 0, maxX: reversedX ? 0 : overflowX,
+      minY: reversedY ? -overflowY : 0, maxY: reversedY ? 0 : overflowY,
+    };
+  }
+
   function canScroll(el, dx, dy) {
     const style = getComputedStyle(el);
     const scrollsY = el === document.body || /(auto|scroll|overlay)/.test(style.overflowY);
     const scrollsX = el === document.body || /(auto|scroll|overlay)/.test(style.overflowX);
-    if (dy && scrollsY && (dy > 0 ? el.scrollTop + el.clientHeight < el.scrollHeight - 1 : el.scrollTop > 0)) return true;
-    if (dx && scrollsX && (dx > 0 ? el.scrollLeft + el.clientWidth < el.scrollWidth - 1 : el.scrollLeft > 0)) return true;
+    const range = scrollRange(el, style);
+    if (dy && scrollsY && (dy > 0 ? el.scrollTop < range.maxY - 1 : el.scrollTop > range.minY)) return true;
+    if (dx && scrollsX && (dx > 0 ? el.scrollLeft < range.maxX - 1 : el.scrollLeft > range.minX)) return true;
     return false;
   }
 
@@ -794,15 +810,14 @@
     // If the box moved by itself, carry on from where it is.
     if (Math.abs(g.el.scrollTop - g.y) > 2) g.y = g.el.scrollTop;
     if (Math.abs(g.el.scrollLeft - g.x) > 2) g.x = g.el.scrollLeft;
-    const maxX = Math.max(0, g.el.scrollWidth - g.el.clientWidth);
-    const maxY = Math.max(0, g.el.scrollHeight - g.el.clientHeight);
+    const { minX, maxX, minY, maxY } = scrollRange(g.el);
     g.x += g.vx * dt;
     g.y += g.vy * dt;
     // Reaching an end stops the glide that way.
-    if ((g.x <= 0 && g.vx < 0) || (g.x >= maxX && g.vx > 0)) g.vx = 0;
-    if ((g.y <= 0 && g.vy < 0) || (g.y >= maxY && g.vy > 0)) g.vy = 0;
-    g.x = Math.max(0, Math.min(maxX, g.x));
-    g.y = Math.max(0, Math.min(maxY, g.y));
+    if ((g.x <= minX && g.vx < 0) || (g.x >= maxX && g.vx > 0)) g.vx = 0;
+    if ((g.y <= minY && g.vy < 0) || (g.y >= maxY && g.vy > 0)) g.vy = 0;
+    g.x = Math.max(minX, Math.min(maxX, g.x));
+    g.y = Math.max(minY, Math.min(maxY, g.y));
     const decay = Math.exp(-GLIDE_RATE * dt);
     g.vx *= decay;
     g.vy *= decay;

@@ -3,10 +3,12 @@ import Network
 
 /// Lets the simulator be driven from the Mac during testing: opening pages, simulated remote
 /// presses and running page scripts. It only starts when Lantern is launched with LANTERN_DEBUG=1,
-/// so the app on the TV never listens on the network.
+/// so the app on the TV never listens on the network. LANTERN_DEBUG=lan, set only when launching
+/// from the Mac, opens it to the local network so a real TV can be driven the same way.
 @MainActor
 final class TestServer {
-    static var isEnabled: Bool { ProcessInfo.processInfo.environment["LANTERN_DEBUG"] == "1" }
+    static var isEnabled: Bool { ["1", "lan"].contains(ProcessInfo.processInfo.environment["LANTERN_DEBUG"]) }
+    private static var onNetwork: Bool { ProcessInfo.processInfo.environment["LANTERN_DEBUG"] == "lan" }
 
     var onOpen: ((URL) -> Void)?
     var onCommand: (([String: Any], @escaping (Any?) -> Void) -> Void)?
@@ -17,9 +19,16 @@ final class TestServer {
         guard Self.isEnabled, listener == nil, let port = NWEndpoint.Port(rawValue: 8765) else { return }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        // Only reachable from the Mac running the simulator.
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
-        guard let listener = try? NWListener(using: parameters) else { return }
+        let listener: NWListener
+        if Self.onNetwork {
+            guard let open = try? NWListener(using: parameters, on: port) else { return }
+            listener = open
+        } else {
+            // Only reachable from the Mac running the simulator.
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+            guard let local = try? NWListener(using: parameters) else { return }
+            listener = local
+        }
         listener.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in self?.accept(connection) }
         }
