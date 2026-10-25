@@ -67,6 +67,9 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly) BOOL canGoBack;
 @property (nonatomic, readonly) BOOL canGoForward;
 @property (nonatomic) CGFloat pageZoom;
+/// Pixels the page is drawn with per point, in place of the screen's own (0 follows the
+/// screen). Pages see it as `devicePixelRatio`, so they also pick images for it.
+@property (nonatomic) CGFloat renderScale;
 /// How much memory the page's process is using, in bytes. The simulator reports it; on a real
 /// Apple TV tvOS doesn't, and this is 0.
 @property (nonatomic, readonly) uint64_t pageMemoryFootprint;
@@ -87,6 +90,8 @@ NS_SWIFT_UI_ACTOR
 /// Blocks requests matching WebKit content-blocker rules (JSON). Pages asked for while the
 /// rules compile wait for them, so the first page is covered too.
 - (void)installContentRules:(NSString *)encodedRules;
+/// Test-only: stops blocking, to measure what blocking saves.
+- (void)removeContentRules;
 
 /// Shuts down a page that has frozen, so you can leave it. The delegate is told the page's
 /// process stopped, and the view is ready to load something else.

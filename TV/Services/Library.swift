@@ -179,7 +179,7 @@ final class Library: ObservableObject {
     }
 
     /// A site's name without "www." or "m.", so its desktop and mobile pages share settings.
-    private static func siteKey(for url: URL) -> String? {
+    static func siteKey(for url: URL) -> String? {
         guard var host = url.host?.lowercased() else { return nil }
         for prefix in ["www.", "m."] where host.hasPrefix(prefix) {
             host.removeFirst(prefix.count)

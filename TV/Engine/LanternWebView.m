@@ -27,6 +27,15 @@ static id LanternGet(id object, NSString *selectorName) {
     return ((id (*)(id, SEL))objc_msgSend)(object, selector);
 }
 
+/// Calls a method for its effect. Methods that return nothing must go through here: reading a
+/// result from them (as LanternGet does) retains whatever was left in the register and crashes.
+static void LanternCall(id object, NSString *selectorName) {
+    SEL selector = NSSelectorFromString(selectorName);
+    if (object != nil && [object respondsToSelector:selector]) {
+        ((void (*)(id, SEL))objc_msgSend)(object, selector);
+    }
+}
+
 static BOOL LanternGetBool(id object, NSString *selectorName) {
     SEL selector = NSSelectorFromString(selectorName);
     if (object == nil || ![object respondsToSelector:selector]) {
@@ -580,6 +589,21 @@ static NSMapTable *LanternOwnersByEngine(void) {
     ((void (*)(id, SEL, id))objc_msgSend)(_engine, overrideViewport, arguments);
 }
 
+- (CGFloat)renderScale {
+    SEL selector = NSSelectorFromString(@"_overrideDeviceScaleFactor");
+    if (![_engine respondsToSelector:selector]) {
+        return 0;
+    }
+    return ((CGFloat (*)(id, SEL))objc_msgSend)(_engine, selector);
+}
+
+- (void)setRenderScale:(CGFloat)renderScale {
+    SEL selector = NSSelectorFromString(@"_setOverrideDeviceScaleFactor:");
+    if ([_engine respondsToSelector:selector]) {
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(_engine, selector, renderScale);
+    }
+}
+
 - (CGFloat)pageZoom {
     SEL selector = NSSelectorFromString(@"pageZoom");
     if (![_engine respondsToSelector:selector]) {
@@ -603,12 +627,27 @@ static NSMapTable *LanternOwnersByEngine(void) {
 static id LanternCompiledRules;
 static NSString *LanternCompiledRulesSource;
 
+/// Where compiled rules are kept. The engine's default folder is one tvOS doesn't let apps
+/// write to, so compiling there always failed on the TV and nothing was blocked; Caches is
+/// writable (and the rules are compiled again at each launch if tvOS clears it).
+static id LanternRuleListStore(void) {
+    Class storeClass = NSClassFromString(@"WKContentRuleListStore");
+    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *folder = [caches URLByAppendingPathComponent:@"ContentRuleLists" isDirectory:YES];
+    SEL withURL = NSSelectorFromString(@"storeWithURL:");
+    if (folder != nil && [storeClass respondsToSelector:withURL]
+        && [NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil]) {
+        return ((id (*)(id, SEL, id))objc_msgSend)(storeClass, withURL, folder);
+    }
+    return LanternGet(storeClass, @"defaultStore");
+}
+
 - (void)installContentRules:(NSString *)encodedRules {
     if (LanternCompiledRules != nil && [LanternCompiledRulesSource isEqualToString:encodedRules] && _userContent != nil) {
         LanternSetObject(_userContent, @"addContentRuleList:", LanternCompiledRules);
         return;
     }
-    id store = LanternGet(NSClassFromString(@"WKContentRuleListStore"), @"defaultStore");
+    id store = LanternRuleListStore();
     SEL compile = NSSelectorFromString(@"compileContentRuleListForIdentifier:encodedContentRuleList:completionHandler:");
     if (store == nil || ![store respondsToSelector:compile] || _userContent == nil) {
         return;
@@ -630,6 +669,10 @@ static NSString *LanternCompiledRulesSource;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         [weakSelf finishInstallingRules:nil error:nil];
     });
+}
+
+- (void)removeContentRules {
+    LanternCall(_userContent, @"removeAllContentRuleLists");
 }
 
 - (void)finishInstallingRules:(id)list error:(NSError *)error {
@@ -698,19 +741,19 @@ static NSString *LanternCompiledRulesSource;
 }
 
 - (void)goBack {
-    (void)LanternGet(_engine, @"goBack");
+    LanternCall(_engine, @"goBack");
 }
 
 - (void)goForward {
-    (void)LanternGet(_engine, @"goForward");
+    LanternCall(_engine, @"goForward");
 }
 
 - (void)reload {
-    (void)LanternGet(_engine, @"reload");
+    LanternCall(_engine, @"reload");
 }
 
 - (void)stopLoading {
-    (void)LanternGet(_engine, @"stopLoading");
+    LanternCall(_engine, @"stopLoading");
 }
 
 - (void)evaluateJavaScript:(NSString *)script completion:(void (^)(id, NSError *))completion {

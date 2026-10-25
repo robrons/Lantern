@@ -148,6 +148,24 @@ final class BrowserViewController: UIViewController {
     /// small as on a computer screen; 1.5x makes 100% comfortable from the couch.
     static let baseZoom: CGFloat = 1.5
 
+    /// Pixels pages are drawn with per point. A 4K TV has two per point, which makes everything
+    /// a page draws (and the images it picks) take four times the memory it does at 1080p, and
+    /// tvOS stops a page at about 900 MB, sooner when other apps hold memory. At 1.5 text still
+    /// looks sharp from the couch, for a little over half the memory.
+    static let renderScale: CGFloat = 1.5
+    /// A page that has run out of memory comes back drawn at 1080p sharpness, a quarter of
+    /// what 4K takes, and its site stays that way until Lantern is next launched.
+    static let lightRenderScale: CGFloat = 1
+    private var lightSites = Set<String>()
+
+    private func renderScale(for url: URL?) -> CGFloat {
+        // Before the browser is first on screen its traits don't know the screen yet.
+        let screen = traitCollection.displayScale > 0 ? traitCollection.displayScale : UIScreen.main.scale
+        let full = min(Self.renderScale, screen)
+        guard let site = url.flatMap(Library.siteKey(for:)), lightSites.contains(site) else { return full }
+        return min(Self.lightRenderScale, full)
+    }
+
     /// The current page's zoom as shown in the menu; each site remembers its own.
     private var zoom: CGFloat {
         web?.url.map(library.zoom(for:)) ?? 1
@@ -325,6 +343,7 @@ final class BrowserViewController: UIViewController {
         web.mobileUserAgent = UserAgent.iPhoneSafari
         web.prefersMobileSite = { [weak self] url in self?.library.prefersMobileSite(url) ?? false }
         web.layoutZoom = Self.baseZoom
+        web.renderScale = renderScale(for: nil)
         web.installContentRules(ContentRules.blockedDomains)
         return web
     }
@@ -748,6 +767,7 @@ final class BrowserViewController: UIViewController {
         popup = newPopup
         newPopup.delegate = self
         newPopup.layoutZoom = Self.baseZoom
+        newPopup.renderScale = renderScale(for: nil)
 
         popupBackdrop.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         popupBackdrop.frame = view.bounds
@@ -1689,6 +1709,14 @@ extension BrowserViewController {
         if command["engine"] != nil {
             return reply(LanternWebView.engineDiagnostics())
         }
+        if command["noRules"] != nil {
+            web?.removeContentRules()
+            return reply("rules removed")
+        }
+        if let scale = command["renderScale"] as? Double {
+            web?.renderScale = CGFloat(scale)
+            return reply("renderScale \(web?.renderScale ?? -1)")
+        }
         if let zoom = command["zoom"] as? Double {
             web?.pageZoom = 1
             web?.layoutZoom = CGFloat(zoom)
@@ -1817,7 +1845,10 @@ extension BrowserViewController: LanternWebViewDelegate {
             currentPageKey = key
             resetPageWork()
             if let url = webView.url { notePageVisit(url) }
-            if let url = webView.url { webView.layoutZoom = library.zoom(for: url) * Self.baseZoom }
+            if let url = webView.url {
+                webView.layoutZoom = library.zoom(for: url) * Self.baseZoom
+                webView.renderScale = renderScale(for: url)
+            }
             mediaSeen = false
             if inTheater { setTheater(false) }
             onPageChange?(currentSite)
@@ -1884,7 +1915,8 @@ extension BrowserViewController: LanternWebViewDelegate {
         memoryIsLow()
         let reasons = [0: "too much memory", 1: "too much CPU", 2: "stopped by the app", 3: "crashed"]
         let reason = reasons[webView.lastStopReason] ?? "no reason given"
-        PageHealthLog.record("stopped", url: webView.url ?? currentTab?.url, detail: reason)
+        let url = webView.url ?? currentTab?.url
+        PageHealthLog.record("stopped", url: url, detail: "\(reason), drawn at \(webView.renderScale)x")
         resetPageWork()
         // Lantern shut down a frozen page on purpose; carry on with what you asked for.
         if let action = afterFrozenPageStops {
@@ -1894,11 +1926,17 @@ extension BrowserViewController: LanternWebViewDelegate {
         }
         let now = Date()
         defer { lastPageCrash = now }
-        // Reload once; a page that crashes again right away is left alone instead of looping.
-        if let last = lastPageCrash, now.timeIntervalSince(last) < 60 {
+        let site = url.flatMap(Library.siteKey(for:))
+        let alreadyLight = site.map(lightSites.contains) ?? false
+        // The page comes back drawn lighter. One that runs out again right away even then is left
+        // alone instead of looping.
+        if alreadyLight, let last = lastPageCrash, now.timeIntervalSince(last) < 60 {
             toast.show("This page keeps running out of memory, so it won\u{2019}t be reloaded again. Press Back to leave it, or close other apps on the TV to free memory.", for: 9)
         } else {
-            toast.show(webView.lastStopReason == 3 ? "This page crashed and was reloaded." : "This page ran out of memory and was reloaded.", for: 4)
+            if let site { lightSites.insert(site) }
+            webView.renderScale = renderScale(for: url)
+            let what = webView.lastStopReason == 3 ? "This page crashed" : "This page ran out of memory"
+            toast.show(alreadyLight ? "\(what) and was reloaded." : "\(what), so it was reloaded drawn a little less sharply, which takes less memory.", for: 5)
             rememberScrollPosition()
             currentTab?.restoreScrollOnLoad = true
             webView.reload()
