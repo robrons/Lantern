@@ -1,5 +1,6 @@
 #import "LanternWebView.h"
 
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <sys/resource.h>
 
@@ -10,6 +11,13 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 
 static NSString * const LanternMessageHandlerName = @"lantern";
 static void *LanternKVOContext = &LanternKVOContext;
+NSString * const LanternOwnScheme = @"lantern";
+
+/// How long after a click a window the page opens counts as something you asked for.
+static const CFTimeInterval LanternClickWindow = 2;
+/// How long after a click a PDF the page shows in a frame counts as the document you opened. The
+/// page may have to fetch it first.
+static const CFTimeInterval LanternOpenDocumentWindow = 10;
 
 // Rendering milestones the engine can report (_WKRenderingProgressEvents in WebKit's private
 // headers): a page brought back from saved state has drawn most of what it showed before, and
@@ -111,6 +119,163 @@ static BOOL LanternLoadEngine(void) {
     return available;
 }
 
+#pragma mark - Addresses
+
+static BOOL LanternIsWebScheme(NSString *scheme) {
+    NSString *lowercase = scheme.lowercaseString;
+    return [lowercase isEqualToString:@"http"] || [lowercase isEqualToString:@"https"];
+}
+
+/// `value` made safe to put in a query, with nothing left that a query gives meaning to.
+static NSString *LanternQueryValue(NSString *value) {
+    static NSCharacterSet *unreserved;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        unreserved = [NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    });
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:unreserved] ?: @"";
+}
+
+/// Lantern's page showing the PDF at `document`, fetched as if from `referrer`.
+static NSURL *LanternPDFViewerURL(NSURL *document, NSString *referrer) {
+    NSMutableString *address = [NSMutableString stringWithFormat:@"%@://pdf/?url=%@",
+                                LanternOwnScheme, LanternQueryValue(document.absoluteString)];
+    if (referrer.length > 0) {
+        [address appendFormat:@"&from=%@", LanternQueryValue(referrer)];
+    }
+    return [NSURL URLWithString:address];
+}
+
+/// The address a page in Lantern's own scheme stands for, like the PDF its viewer shows.
+static NSURL *LanternAddressShownBy(NSURL *url) {
+    if (![url.scheme.lowercaseString isEqualToString:LanternOwnScheme]) {
+        return nil;
+    }
+    for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+        if ([item.name isEqualToString:@"url"] && item.value != nil) {
+            NSURL *shown = [NSURL URLWithString:item.value];
+            return LanternIsWebScheme(shown.scheme) ? shown : nil;
+        }
+    }
+    return nil;
+}
+
+static NSString *LanternWithoutFragment(NSURL *url) {
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    components.fragment = nil;
+    return components.string ?: url.absoluteString;
+}
+
+/// Whether a page or download is a PDF. Servers often send PDFs as plain downloads, so a
+/// download named like one counts too.
+static BOOL LanternIsPDFResponse(NSURLResponse *response) {
+    NSString *type = response.MIMEType.lowercaseString ?: @"";
+    NSArray<NSString *> *pdfTypes = @[@"application/pdf", @"text/pdf", @"application/x-pdf",
+                                      @"application/acrobat", @"application/vnd.pdf", @"text/x-pdf"];
+    if ([pdfTypes containsObject:type]) {
+        return YES;
+    }
+    NSArray<NSString *> *downloadTypes = @[@"", @"application/octet-stream", @"binary/octet-stream",
+                                           @"application/download", @"application/x-download",
+                                           @"application/force-download", @"application/binary"];
+    NSString *name = response.suggestedFilename ?: response.URL.lastPathComponent;
+    return [downloadTypes containsObject:type] && [name.pathExtension.lowercaseString isEqualToString:@"pdf"];
+}
+
+/// PDFs start with "%PDF", give or take a little junk before it.
+static BOOL LanternLooksLikePDF(NSData *data) {
+    NSData *marker = [@"%PDF" dataUsingEncoding:NSASCIIStringEncoding];
+    NSRange start = NSMakeRange(0, MIN(data.length, (NSUInteger)1024));
+    return data.length > 0 && [data rangeOfData:marker options:0 range:start].location != NSNotFound;
+}
+
+#pragma mark - Own scheme
+
+/// Which LanternSchemeTask wraps each of the engine's requests, so a request the engine stops
+/// is never answered (the engine throws if it is).
+static NSMapTable *LanternSchemeTasks(void) {
+    static NSMapTable *tasks;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        tasks = [NSMapTable weakToWeakObjectsMapTable];
+    });
+    return tasks;
+}
+
+@interface LanternSchemeTask ()
+- (instancetype)initWithTask:(id)task webView:(LanternWebView *)webView NS_DESIGNATED_INITIALIZER;
+- (void)markStopped;
+@end
+
+@implementation LanternSchemeTask {
+    id _task;
+    BOOL _responded;
+    BOOL _finished;
+}
+
+- (instancetype)initWithTask:(id)task webView:(LanternWebView *)webView {
+    self = [super init];
+    if (self != nil) {
+        _task = task;
+        _webView = webView;
+    }
+    return self;
+}
+
+- (NSURLRequest *)request {
+    return LanternGet(_task, @"request") ?: [NSURLRequest new];
+}
+
+- (void)markStopped {
+    _stopped = YES;
+}
+
+- (void)respondWithMIMEType:(NSString *)mimeType {
+    if (_stopped || _responded) {
+        return;
+    }
+    _responded = YES;
+    // Lantern makes these afresh whenever they're asked for, so the engine needn't keep them.
+    NSString *type = [mimeType hasPrefix:@"text/"] ? [mimeType stringByAppendingString:@"; charset=utf-8"] : mimeType;
+    NSURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
+                                                          statusCode:200
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:@{@"Content-Type": type, @"Cache-Control": @"no-store"}];
+    LanternSetObject(_task, @"didReceiveResponse:", response);
+}
+
+- (void)sendData:(NSData *)data {
+    if (_stopped || _finished || data.length == 0) {
+        return;
+    }
+    if (!_responded) {
+        [self respondWithMIMEType:@"application/octet-stream"];
+    }
+    LanternSetObject(_task, @"didReceiveData:", data);
+}
+
+- (void)finish {
+    if (_stopped || _finished) {
+        return;
+    }
+    if (!_responded) {
+        [self respondWithMIMEType:@"text/plain"];
+    }
+    _finished = YES;
+    LanternCall(_task, @"didFinish");
+}
+
+- (void)fail {
+    if (_stopped || _finished) {
+        return;
+    }
+    _finished = YES;
+    LanternSetObject(_task, @"didFailWithError:", [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable userInfo:nil]);
+}
+
+@end
+
 #pragma mark - Bridge
 
 /// Which LanternWebView hosts each engine view. Pop-up windows share their opener's script
@@ -136,6 +301,14 @@ static NSMapTable *LanternOwnersByEngine(void) {
 - (UIView *)engineView;
 - (instancetype)initPopupWithFrame:(CGRect)frame configuration:(id)configuration opener:(LanternWebView *)opener NS_DESIGNATED_INITIALIZER;
 - (void)bridgeApplySiteModeForURL:(NSURL *)url preferences:(id)preferences;
+- (void)bridgeNoteReferrer:(nullable NSString *)referrer;
+- (void)bridgeShowPDF:(NSURL *)url;
+- (void)bridgeCantOpen:(NSString *)name;
+- (BOOL)bridgeClickedRecently;
+- (BOOL)bridgeTakeOpenedDocument;
+- (BOOL)bridgeIsWhatWasClicked:(NSURL *)url;
+- (nullable id)bridgeOpenBlankWindowWithConfiguration:(id)configuration;
+- (BOOL)bridgeSendsNavigationToOpener:(NSURLRequest *)request;
 @end
 
 /// Receives the engine's delegate callbacks. It holds the view weakly because the engine
@@ -149,7 +322,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
 + (void)adoptEngineProtocols {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        for (NSString *name in @[@"WKScriptMessageHandler", @"WKNavigationDelegate", @"WKUIDelegate"]) {
+        for (NSString *name in @[@"WKScriptMessageHandler", @"WKNavigationDelegate", @"WKUIDelegate", @"WKURLSchemeHandler"]) {
             Protocol *protocol = objc_getProtocol(name.UTF8String);
             if (protocol != NULL) {
                 class_addProtocol(self, protocol);
@@ -201,20 +374,29 @@ static NSMapTable *LanternOwnersByEngine(void) {
                     decisionHandler:(void (^)(NSInteger policy, id preferences))decisionHandler {
     NSURLRequest *request = LanternGet(navigationAction, @"request");
     NSString *scheme = request.URL.scheme.lowercaseString ?: @"";
+    LanternWebView *owner = self.owner;
+    if ([owner bridgeSendsNavigationToOpener:request]) {
+        decisionHandler(0, preferences);
+        return;
+    }
+    id targetFrame = LanternGet(navigationAction, @"targetFrame");
+    BOOL isMainFrame = LanternGetBool(targetFrame, @"isMainFrame");
+    // Lantern's own pages (like its PDF viewer) only ever fill the page.
+    if ([scheme isEqualToString:LanternOwnScheme]) {
+        decisionHandler(isMainFrame ? 1 : 0, preferences);
+        return;
+    }
     NSArray<NSString *> *webSchemes = @[@"http", @"https", @"about", @"data", @"blob"];
     if (![webSchemes containsObject:scheme]) {
         decisionHandler(0, preferences);
         return;
     }
     // Links that ask for a new window open in place: Lantern has one page at a time.
-    id targetFrame = LanternGet(navigationAction, @"targetFrame");
     if (targetFrame == nil) {
         decisionHandler(0, preferences);
-        [self.owner bridgeLoadRequest:request];
+        [owner bridgeLoadRequest:request];
         return;
     }
-    BOOL isMainFrame = LanternGetBool(targetFrame, @"isMainFrame");
-    LanternWebView *owner = self.owner;
     id<LanternWebViewDelegate> delegate = owner.delegate;
     if (owner != nil && request.URL != nil) {
         if ([delegate respondsToSelector:@selector(webView:shouldBlockURL:mainFrame:)]
@@ -233,10 +415,74 @@ static NSMapTable *LanternOwnersByEngine(void) {
             return;
         }
     }
+    // A download link (one with the `download` attribute) would save a file the TV has nowhere
+    // to keep, so it does nothing. Open it like any link instead: a PDF shows, and any other file
+    // says it can't be opened.
+    if (LanternGetBool(navigationAction, @"shouldPerformDownload")) {
+        decisionHandler(0, preferences);
+        if (LanternIsWebScheme(scheme)) {
+            [owner bridgeLoadRequest:request];
+        } else {
+            [owner bridgeCantOpen:@""];
+        }
+        return;
+    }
     if (isMainFrame) {
         [owner bridgeApplySiteModeForURL:request.URL preferences:preferences];
+        [owner bridgeNoteReferrer:[request valueForHTTPHeaderField:@"Referer"]];
     }
     decisionHandler(1, preferences);
+}
+
+- (void)webView:(id)webView
+    decidePolicyForNavigationResponse:(id)navigationResponse
+                      decisionHandler:(void (^)(NSInteger policy))decisionHandler {
+    NSURLResponse *response = LanternGet(navigationResponse, @"response");
+    LanternWebView *owner = self.owner;
+    if (owner == nil || response.URL == nil) {
+        decisionHandler(1);
+        return;
+    }
+    if (!LanternGetBool(navigationResponse, @"isForMainFrame")) {
+        // A PDF in a frame shows only its first page, as a picture. One that appears as you click
+        // (as chat apps show attachments) is the document you opened: show all of it.
+        if (LanternIsPDFResponse(response) && [owner bridgeTakeOpenedDocument]) {
+            [owner bridgeShowPDF:response.URL];
+        }
+        decisionHandler(1);
+        return;
+    }
+    // The engine hands PDFs to a viewer that doesn't work on tvOS and takes Lantern down with
+    // it. Lantern shows them itself.
+    if (LanternIsPDFResponse(response)) {
+        decisionHandler(0);
+        [owner bridgeShowPDF:response.URL];
+        return;
+    }
+    // Other files the engine can't show would silently do nothing; say so.
+    if ([navigationResponse respondsToSelector:NSSelectorFromString(@"canShowMIMEType")]
+        && !LanternGetBool(navigationResponse, @"canShowMIMEType")) {
+        decisionHandler(0);
+        [owner bridgeCantOpen:response.suggestedFilename ?: @""];
+        return;
+    }
+    decisionHandler(1);
+}
+
+- (void)webView:(id)webView startURLSchemeTask:(id)urlSchemeTask {
+    LanternWebView *owner = [LanternOwnersByEngine() objectForKey:webView] ?: self.owner;
+    LanternSchemeTask *task = [[LanternSchemeTask alloc] initWithTask:urlSchemeTask webView:owner];
+    [LanternSchemeTasks() setObject:task forKey:urlSchemeTask];
+    id<LanternWebViewDelegate> delegate = owner.delegate;
+    if ([delegate respondsToSelector:@selector(webView:startOwnSchemeTask:)]) {
+        [delegate webView:owner startOwnSchemeTask:task];
+    } else {
+        [task fail];
+    }
+}
+
+- (void)webView:(id)webView stopURLSchemeTask:(id)urlSchemeTask {
+    [[LanternSchemeTasks() objectForKey:urlSchemeTask] markStopped];
 }
 
 - (id)webView:(id)webView
@@ -244,15 +490,16 @@ static NSMapTable *LanternOwnersByEngine(void) {
                forNavigationAction:(id)navigationAction
                     windowFeatures:(id)windowFeatures {
     NSURLRequest *request = LanternGet(navigationAction, @"request");
-    if (request.URL == nil || request.URL.absoluteString.length == 0) {
-        return nil;
+    LanternWebView *owner = self.owner;
+    if (request.URL == nil || request.URL.absoluteString.length == 0
+        || [request.URL.absoluteString isEqualToString:@"about:blank"]) {
+        return [owner bridgeOpenBlankWindowWithConfiguration:configuration];
     }
     // A link opening in a new tab opens here instead.
     SEL typeSelector = NSSelectorFromString(@"navigationType");
     NSInteger type = [navigationAction respondsToSelector:typeSelector]
         ? ((NSInteger (*)(id, SEL))objc_msgSend)(navigationAction, typeSelector)
         : -1;
-    LanternWebView *owner = self.owner;
     if (type == 0) {
         [owner bridgeLoadRequest:request];
         return nil;
@@ -267,6 +514,12 @@ static NSMapTable *LanternOwnersByEngine(void) {
             [delegate webView:owner didOpenPopup:popup];
         }
         return [popup engineView];
+    }
+    // Many pages open their links with a script, often in a new tab, and buttons open PDFs the
+    // same way. A window that's the link you just clicked, or a PDF, opens in place like a link.
+    if ([owner bridgeClickedRecently] && [owner bridgeIsWhatWasClicked:request.URL]) {
+        [owner bridgeLoadRequest:request];
+        return nil;
     }
     [owner bridgeReceivedMessage:@{@"type": @"popupBlocked", @"url": request.URL.absoluteString}];
     return nil;
@@ -312,6 +565,16 @@ static NSMapTable *LanternOwnersByEngine(void) {
     BOOL _rulesPending;
     NSURLRequest *_pendingRequest;
     NSData *_pendingState;
+    /// The referrer the page now loading was asked for with, to fetch a PDF it turns out to be.
+    NSString *_loadingReferrer;
+    /// When you last clicked in the page, and the link you clicked, if it was one.
+    CFTimeInterval _lastClickTime;
+    NSString *_lastClickedLink;
+    NSURL *_lastClickedPage;
+    /// An empty window the page opened as you clicked, kept out of sight until the page sends it
+    /// somewhere; and, in that window, the page that opened it.
+    LanternWebView *_blankWindow;
+    __weak LanternWebView *_blankWindowOpener;
 }
 
 + (NSArray<NSString *> *)observedKeys {
@@ -348,7 +611,8 @@ static NSMapTable *LanternOwnersByEngine(void) {
     for (id feature in features) {
         NSString *key = LanternGet(feature, @"key");
         if ([key.lowercaseString containsString:@"media"] || [key.lowercaseString containsString:@"source"]
-            || [key.lowercaseString containsString:@"cache"] || [key.lowercaseString containsString:@"memory"]) {
+            || [key.lowercaseString containsString:@"cache"] || [key.lowercaseString containsString:@"memory"]
+            || [key.lowercaseString containsString:@"pdf"]) {
             BOOL enabled = NO;
             SEL isEnabled = NSSelectorFromString(@"_isEnabledForFeature:");
             if ([preferences respondsToSelector:isEnabled]) {
@@ -438,6 +702,13 @@ static NSMapTable *LanternOwnersByEngine(void) {
         userContent,
         NSSelectorFromString(@"addScriptMessageHandler:contentWorld:name:"),
         _bridge, _scriptWorld, LanternMessageHandlerName);
+
+    // Windows a page opens get a copy of this configuration, scheme handler included, so their
+    // requests come here too and are routed by the engine view that made them.
+    SEL setSchemeHandler = NSSelectorFromString(@"setURLSchemeHandler:forURLScheme:");
+    if ([configuration respondsToSelector:setSchemeHandler]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(configuration, setSchemeHandler, _bridge, LanternOwnScheme);
+    }
 
     [self attachEngineWithConfiguration:configuration];
     return self;
@@ -532,7 +803,8 @@ static NSMapTable *LanternOwnersByEngine(void) {
 #pragma mark State
 
 - (NSURL *)URL {
-    return LanternGet(_engine, @"URL");
+    NSURL *url = LanternGet(_engine, @"URL");
+    return LanternAddressShownBy(url) ?: url;
 }
 
 - (NSString *)title {
@@ -803,7 +1075,147 @@ static id LanternRuleListStore(void) {
 #pragma mark Bridge callbacks
 
 - (void)bridgeReceivedMessage:(id)body {
+    // lantern.js says what each click is on just before it clicks, so a window the click opens
+    // can be recognised.
+    if ([body isKindOfClass:NSDictionary.class] && [body[@"type"] isEqual:@"clicking"]) {
+        _lastClickTime = CACurrentMediaTime();
+        _lastClickedPage = LanternGet(_engine, @"URL");
+        id link = body[@"href"];
+        _lastClickedLink = [link isKindOfClass:NSString.class] ? link : nil;
+        return;
+    }
     [self.delegate webView:self didReceiveMessage:body];
+}
+
+- (void)bridgeNoteReferrer:(NSString *)referrer {
+    _loadingReferrer = [referrer copy];
+}
+
+- (void)bridgeShowPDF:(NSURL *)url {
+    if (LanternIsWebScheme(url.scheme)) {
+        [self bridgeLoadRequest:[NSURLRequest requestWithURL:LanternPDFViewerURL(url, _loadingReferrer)]];
+        return;
+    }
+    // A PDF the page made itself can only be read by the page.
+    NSString *scheme = url.scheme.lowercaseString;
+    SEL call = NSSelectorFromString(@"callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:");
+    if (!([scheme isEqualToString:@"blob"] || [scheme isEqualToString:@"data"]) || ![_engine respondsToSelector:call]) {
+        [self bridgeCantOpen:@""];
+        return;
+    }
+    // A blob: address names the document without its #fragment (which arrives as %23).
+    NSString *address = url.absoluteString;
+    if ([scheme isEqualToString:@"blob"]) {
+        NSRange fragment = [address rangeOfString:@"#"];
+        if (fragment.location == NSNotFound) {
+            fragment = [address rangeOfString:@"%23"];
+        }
+        if (fragment.location != NSNotFound) {
+            address = [address substringToIndex:fragment.location];
+        }
+    }
+    NSURL *document = [NSURL URLWithString:address] ?: url;
+    __weak LanternWebView *weakSelf = self;
+    void (^handler)(id, NSError *) = ^(id result, __unused NSError *error) {
+        LanternWebView *view = weakSelf;
+        NSData *data = [result isKindOfClass:NSString.class] ? [[NSData alloc] initWithBase64EncodedString:result options:0] : nil;
+        id<LanternWebViewDelegate> delegate = view.delegate;
+        if (view == nil || !LanternLooksLikePDF(data) || ![delegate respondsToSelector:@selector(webView:didReadPDF:fromAddress:)]) {
+            [view bridgeCantOpen:@""];
+            return;
+        }
+        [delegate webView:view didReadPDF:data fromAddress:document];
+        [view bridgeLoadRequest:[NSURLRequest requestWithURL:LanternPDFViewerURL(document, nil)]];
+    };
+    ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(
+        _engine, call, @"return await window.__lantern.readDocument(address)",
+        @{@"address": address}, nil, _scriptWorld, handler);
+}
+
+- (void)bridgeCantOpen:(NSString *)name {
+    [self bridgeReceivedMessage:@{@"type": @"cantOpen", @"name": name ?: @""}];
+}
+
+- (BOOL)bridgeClickedRecently {
+    return CACurrentMediaTime() - _lastClickTime < LanternClickWindow;
+}
+
+/// Whether you clicked on this page a moment ago, and it hasn't opened anything since.
+- (BOOL)bridgeTakeOpenedDocument {
+    NSURL *page = LanternGet(_engine, @"URL");
+    if (CACurrentMediaTime() - _lastClickTime > LanternOpenDocumentWindow || ![page isEqual:_lastClickedPage]) {
+        return NO;
+    }
+    _lastClickTime = 0;
+    return YES;
+}
+
+- (BOOL)bridgeIsWhatWasClicked:(NSURL *)url {
+    if (!LanternIsWebScheme(url.scheme)) {
+        return NO;
+    }
+    if ([url.path.pathExtension.lowercaseString isEqualToString:@"pdf"]) {
+        return YES;
+    }
+    NSURL *link = _lastClickedLink != nil ? [NSURL URLWithString:_lastClickedLink] : nil;
+    return link != nil && [LanternWithoutFragment(link) isEqualToString:LanternWithoutFragment(url)];
+}
+
+/// Pages often open an empty window as you click and send it to a document once it's ready
+/// (a PDF they make, say). The window waits out of sight to see where it goes.
+- (id)bridgeOpenBlankWindowWithConfiguration:(id)configuration {
+    if (![self bridgeClickedRecently]) {
+        return nil;
+    }
+    LanternWebView *window = [[LanternWebView alloc] initPopupWithFrame:self.bounds configuration:configuration opener:self];
+    window->_blankWindowOpener = self;
+    _blankWindow = window;
+    __weak LanternWebView *weakSelf = self;
+    __weak LanternWebView *weakWindow = window;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        LanternWebView *opener = weakSelf;
+        if (opener != nil && opener->_blankWindow == weakWindow) {
+            opener->_blankWindow = nil;
+        }
+    });
+    return [window engineView];
+}
+
+/// In a window waiting out of sight: where the page first sends it decides what happens. A
+/// sign-in window shows as a window; the link you clicked, or a PDF, opens in place of the page
+/// that opened it; anything else is blocked like any other pop-up.
+- (BOOL)bridgeSendsNavigationToOpener:(NSURLRequest *)request {
+    LanternWebView *opener = _blankWindowOpener;
+    NSString *address = request.URL.absoluteString ?: @"";
+    if (opener == nil || address.length == 0 || [address isEqualToString:@"about:blank"]) {
+        return NO;
+    }
+    _blankWindowOpener = nil;
+    if (opener->_blankWindow == self) {
+        opener->_blankWindow = nil;
+    }
+    id<LanternWebViewDelegate> delegate = opener.delegate;
+    if ([delegate respondsToSelector:@selector(webView:shouldOpenPopupForURL:)]
+        && [delegate webView:opener shouldOpenPopupForURL:request.URL]) {
+        if ([delegate respondsToSelector:@selector(webView:didOpenPopup:)]) {
+            [delegate webView:opener didOpenPopup:self];
+        }
+        return NO;
+    }
+    // The engine is still telling this window about the navigation; let it go afterwards.
+    LanternWebView *window = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        (void)window;
+    });
+    if ([opener bridgeIsWhatWasClicked:request.URL]) {
+        [opener bridgeLoadRequest:request];
+    } else if (LanternIsWebScheme(request.URL.scheme)) {
+        [opener bridgeReceivedMessage:@{@"type": @"popupBlocked", @"url": address}];
+    } else {
+        // A document the page made itself (a blob: or data: address), often a PDF it built.
+        [opener bridgeShowPDF:request.URL];
+    }
+    return YES;
 }
 
 - (void)bridgeDidFinishNavigation {

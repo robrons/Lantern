@@ -4,6 +4,27 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class LanternWebView;
 
+/// Lantern's own scheme, for pages Lantern makes itself. `lantern://pdf/?url=<address>` shows the
+/// PDF at that address (the engine on tvOS can't), and a page that does reports that address
+/// as its own.
+FOUNDATION_EXPORT NSString * const LanternOwnScheme;
+
+/// A request for an address in Lantern's own scheme, answered a piece at a time. Every request
+/// must end with `finish` or `fail`, or its page keeps loading.
+NS_SWIFT_UI_ACTOR
+@interface LanternSchemeTask : NSObject
+@property (nonatomic, readonly) NSURLRequest *request;
+/// The view whose page asked.
+@property (nonatomic, readonly, weak, nullable) LanternWebView *webView;
+/// The page went away; anything sent now is dropped.
+@property (nonatomic, readonly, getter=isStopped) BOOL stopped;
+- (void)respondWithMIMEType:(NSString *)mimeType;
+- (void)sendData:(NSData *)data;
+- (void)finish;
+- (void)fail;
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
 NS_SWIFT_UI_ACTOR
 @protocol LanternWebViewDelegate <NSObject>
 /// Title, address, loading progress or back/forward availability changed.
@@ -35,6 +56,12 @@ NS_SWIFT_UI_ACTOR
 - (BOOL)webView:(LanternWebView *)webView shouldBlockURL:(NSURL *)url mainFrame:(BOOL)isMainFrame;
 /// Asked before a page loads; returning an address loads that instead (used for SafeSearch).
 - (nullable NSURL *)webView:(LanternWebView *)webView replacementForURL:(NSURL *)url;
+/// A PDF the page made itself (at a blob: or data: address), read out of the page because
+/// nothing else can fetch it. Lantern's viewer asks for `address` next.
+- (void)webView:(LanternWebView *)webView didReadPDF:(NSData *)data fromAddress:(NSURL *)address;
+/// The page asked for an address in Lantern's own scheme. Without this, such requests fail.
+- (void)webView:(LanternWebView *)webView startOwnSchemeTask:(LanternSchemeTask *)task
+    NS_SWIFT_NAME(webView(_:startOwnSchemeTask:));
 @end
 
 /// Hosts Safari's web engine, which ships on tvOS but is not part of the public SDK.

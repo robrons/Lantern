@@ -259,6 +259,14 @@
     return double;
   }
 
+  /// The address of the link `el` is in, if it's in one.
+  function linkOf(el) {
+    for (let e = el; e && e.nodeType === 1; e = parentOf(e)) {
+      if (e.tagName === 'A' && typeof e.href === 'string' && e.href) return e.href;
+    }
+    return null;
+  }
+
   // Where text typed on the TV, or a choice from a list, should land: an element in this
   // frame, or a child frame the last click was forwarded to.
   let focusTarget = null;
@@ -272,6 +280,8 @@
       return 'none';
     }
     markUserAction();
+    // Lantern opens a window this click makes the page open, if it's the link you clicked.
+    post({ type: 'clicking', href: linkOf(el) });
     const x = target.x;
     const y = target.y;
 
@@ -1023,6 +1033,18 @@
 
   if (isTop) {
     const scale = (viewWidth) => window.innerWidth / viewWidth;
+    // A document the page made itself (a blob: or data: address, as chat apps use for
+    // attachments), as base64, so Lantern can show it. Only the page that made it can read it.
+    const readDocument = async (address) => {
+      const response = await fetch(address);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length > 100 * 1048576) return null;
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(binary);
+    };
     window.__lantern = {
       hover: (x, y, vw) => {
         const s = scale(vw);
@@ -1054,6 +1076,7 @@
       returnToVideo,
       exitTheater: () => exitTheater(),
       info: () => ({ icon: bestIcon(), theater: !!stage }),
+      readDocument,
     };
   } else {
     window.__lantern = {};

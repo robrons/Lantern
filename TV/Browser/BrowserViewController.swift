@@ -1639,6 +1639,9 @@ final class BrowserViewController: UIViewController {
             toast.show("Blocked a pop-up", for: 2)
         case "adBlocked":
             toast.show("Blocked a jump to an ad page", for: 2)
+        case "cantOpen":
+            let name = body["name"] as? String ?? ""
+            toast.show(name.isEmpty ? "This file can\u{2019}t be opened here." : "\u{201C}\(name)\u{201D} can\u{2019}t be opened here.", for: 4)
         case "bigBlur":
             PageHealthLog.record("blur", url: web?.url, detail: body["detail"] as? String ?? "")
         default:
@@ -1963,6 +1966,14 @@ extension BrowserViewController: LanternWebViewDelegate {
 
     func webView(_ webView: LanternWebView, replacementFor url: URL) -> URL? {
         SiteBlocklist.safeSearchURL(for: url)
+    }
+
+    func webView(_ webView: LanternWebView, startOwnSchemeTask task: LanternSchemeTask) {
+        PDFViewer.shared.start(task)
+    }
+
+    func webView(_ webView: LanternWebView, didReadPDF data: Data, fromAddress address: URL) {
+        PDFViewer.shared.keep(data, for: address)
     }
 
     func webView(_ webView: LanternWebView, didOpenPopup newPopup: LanternWebView) {
