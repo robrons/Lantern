@@ -142,6 +142,10 @@ NS_SWIFT_UI_ACTOR
 - (void)evaluateJavaScript:(NSString *)script
                 completion:(nullable void (^)(id _Nullable result, NSError * _Nullable error))completion;
 
+/// The same for a script body that returns a promise: `completion` gets what it resolves to.
+- (void)evaluateAsyncJavaScript:(NSString *)body
+                     completion:(nullable void (^)(id _Nullable result, NSError * _Nullable error))completion;
+
 /// The cookies the page has, so a video it plays can be fetched the same way.
 - (void)fetchCookies:(void (^)(NSArray<NSHTTPCookie *> *cookies))completion;
 

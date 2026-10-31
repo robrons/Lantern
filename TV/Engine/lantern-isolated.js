@@ -785,6 +785,9 @@
 
   // ---- Scrolling ----
 
+  // Set when this frame's <iframe scrolling="no"> forbids moving its page.
+  let rootLocked = false;
+
   /// How far a box scrolls each way. Usually from 0 to the overflow, but a box that starts at
   /// its end, like a chat laid out bottom-up (column-reverse) or a right-to-left row, scrolls
   /// from minus the overflow to 0.
@@ -810,10 +813,33 @@
     return false;
   }
 
-  /// 'inner' when the pointer is over a scrollable box inside the page, otherwise 'page'.
-  function scrollerAt(x, y) {
+  /// Whether this frame's whole page can move that way. The page or its frame can forbid it.
+  function rootCanScroll(dx, dy) {
+    if (rootLocked) return false;
+    const root = document.scrollingElement || document.documentElement;
+    const clipped = (axis) => {
+      const own = getComputedStyle(document.documentElement)[axis];
+      if (own !== 'visible') return /(hidden|clip)/.test(own);
+      return !!document.body && /(hidden|clip)/.test(getComputedStyle(document.body)[axis]);
+    };
+    const { minX, maxX, minY, maxY } = scrollRange(root);
+    if (dy && !clipped('overflowY') && (dy > 0 ? root.scrollTop < maxY - 1 : root.scrollTop > minY)) return true;
+    if (dx && !clipped('overflowX') && (dx > 0 ? root.scrollLeft < maxX - 1 : root.scrollLeft > minX)) return true;
+    return false;
+  }
+
+  /// A message for the frame under the pointer, with the pointer in the frame's own coordinates.
+  function sendToFrame(frame, x, y, data) {
+    const p = framePoint(frame, x, y);
+    const locked = frame.getAttribute('scrolling') === 'no';
+    send(frame.contentWindow, Object.assign({ x: p.x, y: p.y, locked }, data));
+  }
+
+  /// What's scrollable from `start` up: 'inner' for a box inside the page, 'page' for the page
+  /// itself, and 'none' if nothing here scrolls.
+  function scrollerFrom(start) {
     let depth = 0;
-    for (let e = elementAt(x, y); e && e.nodeType === 1 && e !== document.documentElement && depth < 25; e = parentOf(e), depth++) {
+    for (let e = start; e && e.nodeType === 1 && e !== document.documentElement && depth < 25; e = parentOf(e), depth++) {
       if (e === document.body) break;
       const style = getComputedStyle(e);
       const scrollsY = /(auto|scroll|overlay)/.test(style.overflowY) && e.scrollHeight > e.clientHeight + 1;
@@ -821,17 +847,62 @@
       if (scrollsY || scrollsX) return 'inner';
     }
     const root = document.scrollingElement || document.documentElement;
-    return root.scrollHeight > root.clientHeight + 1 ? 'page' : 'inner';
+    if (root.scrollHeight <= root.clientHeight + 1) return 'none';
+    return isTop || rootCanScroll(0, 1) || rootCanScroll(0, -1) ? 'page' : 'none';
+  }
+
+  // A frame answers by message. One that doesn't answer soon, such as a verification check that
+  // Lantern leaves alone, is taken to have nothing to scroll.
+  const FRAME_ANSWER_TIME = 150;
+  const frameAnswers = new Map();
+  let nextFrameAnswer = 1;
+
+  function askFrame(frame, x, y) {
+    return new Promise((resolve) => {
+      const id = nextFrameAnswer++;
+      const timer = setTimeout(() => {
+        frameAnswers.delete(id);
+        resolve('none');
+      }, FRAME_ANSWER_TIME);
+      frameAnswers.set(id, (result) => {
+        clearTimeout(timer);
+        frameAnswers.delete(id);
+        resolve(result);
+      });
+      sendToFrame(frame, x, y, { t: 'scroller', id });
+    });
+  }
+
+  /// What a swipe at this point would scroll, or a promise of that if a frame has to be asked.
+  /// A frame with something to scroll counts as inside the page, whichever part of it would move.
+  function scrollerAt(x, y) {
+    const el = elementAt(x, y);
+    if (!isFrame(el)) return scrollerFrom(el);
+    return askFrame(el, x, y).then((result) => (result === 'none' ? scrollerFrom(parentOf(el)) : 'inner'));
   }
 
   function scrollAt(x, y, dx, dy, smooth) {
+    const el = elementAt(x, y);
+    if (isFrame(el)) {
+      sendToFrame(el, x, y, { t: 'scroll', dx, dy, smooth });
+      return 'frame';
+    }
+    return scrollFrom(el, dx, dy, smooth);
+  }
+
+  function scrollFrom(start, dx, dy, smooth) {
     const behavior = smooth ? 'smooth' : 'auto';
-    for (let e = elementAt(x, y); e && e.nodeType === 1 && e !== document.documentElement; e = parentOf(e)) {
+    for (let e = start; e && e.nodeType === 1 && e !== document.documentElement; e = parentOf(e)) {
       if (e === document.body && document.scrollingElement === document.documentElement) break;
       if (canScroll(e, dx, dy)) {
         e.scrollBy({ left: dx, top: dy, behavior });
         return 'inner';
       }
+    }
+    // A frame that can't go any further passes the swipe on to the page around it.
+    if (!isTop && !rootCanScroll(dx, dy)) {
+      send(window.parent, { t: 'scroll', dx, dy, smooth });
+      return 'parent';
     }
     const root = document.scrollingElement || document.documentElement;
     if (dy < 0 && !dx && root.scrollTop <= 0) return 'top';
@@ -843,16 +914,40 @@
   // speed, and the box slows to a stop by itself, one animation frame at a time.
   const GLIDE_RATE = 4.5;
   let glide = null;
+  // The engine holds a frame from another site to about 30 animation frames and timers a second,
+  // so a frame glides in step with the top frame, which isn't held back.
+  let waitingGlideStep = null;
+  function nextGlideStep(step) {
+    if (isTop) {
+      requestAnimationFrame(step);
+    } else {
+      waitingGlideStep = step;
+      send(window.top, { t: 'glideStepPlease' });
+    }
+  }
 
   function glideAt(x, y, dx, dy, maxSpeed) {
+    const el = elementAt(x, y);
+    if (isFrame(el)) {
+      sendToFrame(el, x, y, { t: 'glide', dx, dy, maxSpeed });
+      return 'frame';
+    }
+    return glideFrom(el, dx, dy, maxSpeed);
+  }
+
+  function glideFrom(start, dx, dy, maxSpeed) {
     const root = document.scrollingElement || document.documentElement;
     let target = root;
-    for (let e = elementAt(x, y); e && e.nodeType === 1 && e !== document.documentElement; e = parentOf(e)) {
+    for (let e = start; e && e.nodeType === 1 && e !== document.documentElement; e = parentOf(e)) {
       if (e === document.body && document.scrollingElement === document.documentElement) break;
       if (canScroll(e, dx, dy)) {
         target = e;
         break;
       }
+    }
+    if (target === root && !isTop && !rootCanScroll(dx, dy)) {
+      send(window.parent, { t: 'glide', dx, dy, maxSpeed });
+      return 'parent';
     }
     if (!glide || glide.el !== target) {
       glide = { el: target, vx: 0, vy: 0, x: target.scrollLeft, y: target.scrollTop, last: 0, running: false };
@@ -867,7 +962,7 @@
       glide.x = target.scrollLeft;
       glide.y = target.scrollTop;
       glide.last = performance.now();
-      requestAnimationFrame(stepGlide);
+      nextGlideStep(stepGlide);
     }
     return target === root ? 'page' : 'inner';
   }
@@ -904,7 +999,7 @@
       g.running = false;
       return;
     }
-    requestAnimationFrame(stepGlide);
+    nextGlideStep(stepGlide);
   }
 
   // ---- Huge blurred backgrounds ----
@@ -1002,6 +1097,18 @@
     if (!data || data.__lantern !== TOKEN) return;
     event.stopImmediatePropagation();
 
+    if (data.t === 'glideStepPlease') {
+      const asker = event.source;
+      requestAnimationFrame(() => send(asker, { t: 'glideStep' }));
+      return;
+    }
+    if (data.t === 'glideStep') {
+      const step = waitingGlideStep;
+      waitingGlideStep = null;
+      if (step) step(performance.now());
+      return;
+    }
+
     if (!isTop && event.source === window.parent) {
       if (isVerificationFrame) {
         if (data.t === 'click') post({ type: 'verification' });
@@ -1017,7 +1124,34 @@
         case 'fullScreen': fullScreen(null); break;
         case 'resumeAt': resumeAt(data.seconds); break;
         case 'exitStage': exitTheater({ notifyParent: false }); break;
+        case 'scroller':
+          rootLocked = data.locked;
+          Promise.resolve(scrollerAt(data.x, data.y)).then((result) => {
+            send(window.parent, { t: 'scrollerAnswer', id: data.id, result });
+          });
+          break;
+        case 'scroll':
+          rootLocked = data.locked;
+          scrollAt(data.x, data.y, data.dx, data.dy, data.smooth);
+          break;
+        case 'glide':
+          rootLocked = data.locked;
+          glideAt(data.x, data.y, data.dx, data.dy, data.maxSpeed);
+          break;
       }
+      return;
+    }
+
+    if (data.t === 'scrollerAnswer') {
+      const answer = frameAnswers.get(data.id);
+      if (answer) answer(data.result);
+      return;
+    }
+    if (data.t === 'scroll' || data.t === 'glide') {
+      const frame = frameFor(event.source);
+      if (!frame) return;
+      if (data.t === 'scroll') scrollFrom(parentOf(frame), data.dx, data.dy, data.smooth);
+      else glideFrom(parentOf(frame), data.dx, data.dy, data.maxSpeed);
       return;
     }
 
@@ -1057,7 +1191,11 @@
         const s = scale(vw);
         return scrollAt(x * s, y * s, dx * s, dy * s, smooth);
       },
-      scroller: (x, y, vw) => { const s = scale(vw); return scrollerAt(x * s, y * s); },
+      scroller: async (x, y, vw) => {
+        const s = scale(vw);
+        const result = await scrollerAt(x * s, y * s);
+        return result === 'page' ? 'page' : 'inner';
+      },
       glide: (x, y, dx, dy, vw) => {
         const s = scale(vw);
         return glideAt(x * s, y * s, dx * s, dy * s, 6000 * s);

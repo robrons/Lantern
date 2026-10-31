@@ -1044,6 +1044,22 @@ static id LanternRuleListStore(void) {
     ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(_engine, selector, script, nil, _scriptWorld, handler);
 }
 
+- (void)evaluateAsyncJavaScript:(NSString *)body completion:(void (^)(id, NSError *))completion {
+    SEL selector = NSSelectorFromString(@"callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:");
+    if (![_engine respondsToSelector:selector]) {
+        if (completion != nil) {
+            completion(nil, nil);
+        }
+        return;
+    }
+    void (^handler)(id, NSError *) = ^(id result, NSError *error) {
+        if (completion != nil) {
+            completion(result, error);
+        }
+    };
+    ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(_engine, selector, body, @{}, nil, _scriptWorld, handler);
+}
+
 - (void)fetchCookies:(void (^)(NSArray<NSHTTPCookie *> *))completion {
     id configuration = LanternGet(_engine, @"configuration");
     id store = LanternGet(LanternGet(configuration, @"websiteDataStore"), @"httpCookieStore");

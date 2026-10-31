@@ -694,10 +694,24 @@ final class BrowserViewController: UIViewController {
             completion?(nil)
             return
         }
+        web.evaluateJavaScript(script, completion: tracked(completion))
+    }
+
+    /// `run`, for a script that may have to wait, such as for an answer from a frame.
+    private func runWaiting(_ script: String, completion: @escaping (Any?) -> Void) {
+        guard let web = activeWeb else {
+            completion(nil)
+            return
+        }
+        web.evaluateAsyncJavaScript("return \(script)", completion: tracked(completion))
+    }
+
+    /// Notes that the page owes an answer, for `pageIsResponsive`, until the handler is called.
+    private func tracked(_ completion: ((Any?) -> Void)?) -> (Any?, Error?) -> Void {
         let id = nextCallID
         nextCallID += 1
         pendingCalls[id] = CACurrentMediaTime()
-        web.evaluateJavaScript(script) { [weak self] result, _ in
+        return { [weak self] result, _ in
             if let self {
                 self.pendingCalls[id] = nil
                 if self.pendingCalls.isEmpty { self.busyNoticeShown = false }
@@ -1045,11 +1059,11 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    /// Finds out whether the pointer is over a scrollable box inside the page.
+    /// Finds out whether the pointer is over a scrollable box or frame inside the page.
     private func checkScroller(then action: (() -> Void)? = nil) {
         guard pageIsResponsive() else { return }
         let target = pagePoint(pointerPosition)
-        run(PageScripts.call("scroller", target.x, target.y, pageWidth)) { [weak self] result in
+        runWaiting(PageScripts.call("scroller", target.x, target.y, pageWidth)) { [weak self] result in
             self?.scrollsInnerBox = result as? String == "inner"
             action?()
         }
