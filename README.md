@@ -14,8 +14,8 @@ tvOS ships Safari's web engine but doesn't let apps use it. Web loads it anyway 
 - **Full-screen video in Apple's player.** Hold Play/Pause (or use a site's own full-screen button) and the video opens in AVKit's player: true full screen, audio in sync, click to pause, swipe to scrub.
 - **Works with embedded players.** Clicks, typing and full screen reach video players inside frames from other sites. Scrolling reaches frames too, so pages that show everything in one, like Claude docs, scroll as usual; at the end of a frame, or over one with nothing to scroll, the page around it moves instead.
 - **Subtitles for any video.** In full screen, the Subtitles button in the player's controls lists subtitles from OpenSubtitles.com for whatever is playing, worked out from the video's file name, its tags and the page title. Ones made from the exact same video file come first and are already in step. Pick one and it shows straight away; Timing nudges it earlier or later while the video plays. Each video remembers its subtitles and timing. Needs a free API key (see [Subtitles](#subtitles)).
-- **Address bar with suggestions.** Apple's keyboard sits along the top, so dictation from the remote and typing from your iPhone work as usual, and suggestions fill the screen below as you type or speak: your own sites first, then Google's completions. Two or three letters and a pick usually does it. After you dictate, the search goes by itself after a moment unless you move down to pick something else.
-- **Typing on pages.** Clicking a text field on a page opens the tvOS keyboard; after you dictate, it finishes by itself once you let go of the mic.
+- **Address bar with suggestions.** Type or dictate with Apple's keyboard. Suggestions show your own sites first, then Google's completions. Pause as long as you like. Hold the mic again to keep speaking, then press Play/Pause or select a result to go.
+- **Typing on pages.** Click a field and dictate in as many phrases as you need. Choose Done or Search to finish. Back puts the draft in the field without pressing Enter. Click the field again to continue.
 - **Tabs.** Up to five tabs; flick left or right to switch. Only the tab on screen is loaded, so tabs never add up in memory. Coming back to a tab shows how you left it at once while it reloads underneath, with its Back history, scroll position, typed text and video position restored.
 - **PDFs.** Links to PDFs open as a page of their own, every page sharp at any zoom, with the document's links working and a page count as you scroll. A PDF a site shows in a little window as you click it (as chat apps do with attachments) opens full screen the same way. Downloads of other kinds of file say they can't be opened instead of doing nothing.
 - **Sign-in windows, without ad pop-ups.** "Sign in with Google" and similar windows open over the page and stay connected to it, so sign-ins complete and the window closes itself. A window a script opens as you click a link (or a PDF) opens in place like the link; other windows opened by scripts are blocked, and requests to common ad and pop-under networks are blocked by WebKit content rules, including redirects that try to jump to an ad page. Links that wait for blocked analytics to count the click still go.
@@ -35,8 +35,8 @@ tvOS ships Safari's web engine but doesn't let apps use it. Web loads it anyway 
 | Click | Select what's outlined |
 | Hold the click | Open the menu: tabs, address bar, back/forward, favorite, full screen, site version, zoom, pointer speed |
 | Click the top or bottom of the clickpad | Scroll a quarter of a screen |
-| Back | Previous page, then the home screen; on the home screen, press twice to leave |
-| Play/Pause | Play or pause the page's video |
+| Back | Keep edits in a page field or cancel the address bar. While browsing, return to the previous page, then home. At home, press twice to leave. |
+| Play/Pause | Open the current address or highlighted suggestion in the address bar. While browsing, play or pause the video. |
 | Hold Play/Pause | Full screen |
 
 ## Building

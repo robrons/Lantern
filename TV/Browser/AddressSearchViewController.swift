@@ -4,8 +4,8 @@ import UIKit
 /// iPhone's keyboard works), with suggestions filling the screen below it as you type or
 /// speak: your own sites first, then Google's completions. Two or three letters and a pick
 /// usually replaces typing a whole address, and a misheard word still turns up the right
-/// suggestion. Dictated text searches by itself after a moment unless you move down to pick.
-final class AddressSearchViewController: UISearchContainerViewController {
+/// suggestion. Keep the same native editor open across pauses and repeated mic presses.
+final class AddressSearchViewController: UISearchContainerViewController, UISearchBarDelegate {
     private let suggestions: SuggestionsViewController
     private let completion: (String?) -> Void
     private var finished = false
@@ -21,6 +21,7 @@ final class AddressSearchViewController: UISearchContainerViewController {
         search.obscuresBackgroundDuringPresentation = false
         search.hidesNavigationBarDuringPresentation = false
         super.init(searchController: search)
+        search.searchBar.delegate = self
         suggestions.onChoose = { [weak self] text in self?.finish(with: text) }
         modalPresentationStyle = .fullScreen
     }
@@ -33,6 +34,22 @@ final class AddressSearchViewController: UISearchContainerViewController {
         super.viewDidLoad()
         // Follows the TV's light or dark look, so Apple's keyboard letters stay readable.
         view.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
+        let play = UITapGestureRecognizer(target: self, action: #selector(playPressed))
+        play.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
+        view.addGestureRecognizer(play)
+    }
+
+    @objc private func playPressed() {
+        if !suggestions.chooseFocusedRow() {
+            searchBarSearchButtonClicked(searchController.searchBar)
+        }
+    }
+
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        // The keyboard may still have a newer edit than the suggestions list.
+        let text = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        finish(with: text)
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -76,22 +93,15 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
 
     var onChoose: ((String) -> Void)?
     private(set) var rows: [Row] = []
-    private(set) var howChosen = "?"
+    private(set) var howChosen = "submitted query"
 
     private let library: Library
     private let table = UITableView(frame: .zero, style: .plain)
     private var query = ""
-    private var lastQuery = ""
     private var googleTask: URLSessionDataTask?
     private var googleWork: DispatchWorkItem?
     private var googleRows: [Row] = []
-    /// Dictated text arrives several letters at once; typing adds one. After dictation the
-    /// first row goes by itself unless focus moves into the list.
-    private var dictated = false
-    private var lastChange = Date()
-    private var listFocused = false
-    private var countdown: Timer?
-    private static let autoSearchDelay: TimeInterval = 3
+    private var stopped = false
 
     init(library: Library) {
         self.library = library
@@ -117,12 +127,10 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
             table.topAnchor.constraint(equalTo: view.topAnchor),
             table.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-        countdown = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
     }
 
     func stop() {
-        countdown?.invalidate()
-        countdown = nil
+        stopped = true
         googleTask?.cancel()
         googleWork?.cancel()
     }
@@ -130,13 +138,10 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
     // MARK: Text changes
 
     func updateSearchResults(for searchController: UISearchController) {
-        let text = (searchController.searchBar.text ?? "").trimmingCharacters(in: .whitespaces)
-        guard text != query else { return }
-        if abs(text.count - query.count) >= 3 {
-            dictated = true
-        }
+        let text = (searchController.searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stopped, text != query else { return }
         query = text
-        lastChange = Date()
+        googleRows = []
         rebuild()
         fetchGoogle(for: text)
     }
@@ -173,7 +178,6 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
     private func fetchGoogle(for text: String) {
         googleWork?.cancel()
         googleTask?.cancel()
-        googleRows = []
         guard !text.isEmpty, !URLInput.looksLikeAddress(text) else { return }
         let work = DispatchWorkItem { [weak self] in
             var components = URLComponents(string: "https://suggestqueries.google.com/complete/search")!
@@ -183,7 +187,7 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
                 guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
                       json.count >= 2, let completions = json[1] as? [String] else { return }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.query == text else { return }
+                    guard let self, !self.stopped, self.query == text else { return }
                     self.googleRows = completions.prefix(8).map { Row(title: $0, detail: "Google", text: $0, kind: "suggestion") }
                     self.rebuild()
                 }
@@ -195,17 +199,13 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    // MARK: Going by itself after dictation
+    // MARK: Explicit selection
 
-    private func tick() {
-        guard dictated, !listFocused, !rows.isEmpty else { return }
-        let left = Self.autoSearchDelay - Date().timeIntervalSince(lastChange)
-        if left <= 0 {
-            howChosen = "auto after dictation"
-            onChoose?(rows[0].text)
-        } else if let cell = table.cellForRow(at: IndexPath(row: 0, section: 0)) {
-            cell.detailTextLabel?.text = "Going in \(Int(left.rounded(.up)))\u{2026} Move down to pick something else."
-        }
+    func chooseFocusedRow() -> Bool {
+        guard let cell = table.visibleCells.first(where: { $0.isFocused }),
+              let index = table.indexPath(for: cell) else { return false }
+        choose(at: index.row)
+        return true
     }
 
     func choose(at index: Int) {
@@ -222,22 +222,14 @@ final class SuggestionsViewController: UIViewController, UISearchResultsUpdating
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: "row")
         let row = rows[indexPath.row]
         cell.textLabel?.text = row.title
-        cell.detailTextLabel?.text = row.detail
+        cell.detailTextLabel?.text = indexPath.row == 0
+            ? "Hold the mic again to add more. Press Play/Pause to go."
+            : row.detail
         cell.imageView?.image = UIImage(systemName: row.kind == "own site" ? "clock.arrow.circlepath" : (row.kind == "typed address" ? "globe" : "magnifyingglass"))
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         choose(at: indexPath.row)
-    }
-
-    func tableView(_ tableView: UITableView, didUpdateFocusIn context: UITableViewFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
-        // Moving into the list means you're choosing; nothing goes by itself then.
-        if context.nextFocusedIndexPath != nil {
-            listFocused = true
-            if let cell = table.cellForRow(at: IndexPath(row: 0, section: 0)), rows.indices.contains(0) {
-                cell.detailTextLabel?.text = rows[0].detail
-            }
-        }
     }
 }

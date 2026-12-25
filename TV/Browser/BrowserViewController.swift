@@ -1665,13 +1665,14 @@ final class BrowserViewController: UIViewController {
 
     private func presentTextEntry(_ body: [String: Any]) {
         guard presentedViewController == nil else { return }
+        let original = body["value"] as? String ?? ""
         let entry = TextEntryViewController(
             prompt: body["label"] as? String ?? "",
-            text: body["value"] as? String ?? "",
+            text: original,
             inputType: body["inputType"] as? String ?? "text"
-        ) { [weak self] text in
-            guard let self, let text else { return }
-            self.run(PageScripts.call("setText", text))
+        ) { [weak self] text, exit in
+            guard let self, exit == .done || text != original else { return }
+            self.run(PageScripts.call("setText", text, exit == .done))
         }
         present(entry, animated: true)
     }
@@ -1761,6 +1762,13 @@ extension BrowserViewController {
             }
             return reply(toolbarModel.zoomText)
         }
+        #if targetEnvironment(simulator)
+        if let exit = command["endEntry"] as? String, ["done", "back"].contains(exit),
+           let entry = presentedViewController as? TextEntryViewController {
+            entry.simulateExit(exit == "done" ? .done : .back)
+            return reply(exit)
+        }
+        #endif
         if let words = command["dictate"] as? String {
             (presentedViewController as? TextEntryViewController)?.simulateDictation(
                 words, pieces: command["pieces"] as? Int ?? 1, quietly: command["quietly"] != nil)

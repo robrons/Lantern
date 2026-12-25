@@ -277,8 +277,9 @@ final class PlayerSubtitles {
     }
 
     private func searchByName() {
-        let entry = TextEntryViewController(prompt: "Movie or Show", text: guess?.title ?? "", inputType: "text") { [weak self] text in
-            guard let self, let text = text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return }
+        let entry = TextEntryViewController(prompt: "Movie or Show", text: guess?.title ?? "", inputType: "text") { [weak self] value, exit in
+            let text = value.trimmingCharacters(in: .whitespaces)
+            guard let self, exit == .done, !text.isEmpty else { return }
             // The viewer's words win, with "S2E3" or a year picked out as usual.
             self.guess = VideoGuess.parse(text, siteName: nil) ?? VideoGuess(title: text)
             self.imdbID = nil

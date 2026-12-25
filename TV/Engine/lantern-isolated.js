@@ -365,7 +365,7 @@
     return fields.length === 1;
   }
 
-  function applyText(field, value) {
+  function applyText(field, value, submit) {
     try { field.focus({ preventScroll: true }); } catch (e) {}
 
     if (field.isContentEditable) {
@@ -389,17 +389,16 @@
     }
     field.dispatchEvent(new Event('change', { bubbles: true }));
 
-    // The Enter key itself is sent from the page's own world (lantern-page.js) so that
-    // keyCode-based handlers see it.
-    if (shouldSubmit(field)) {
+    // Back keeps the edit. Only an explicit submit asks lantern-page.js to send Enter.
+    if (submit === true && shouldSubmit(field)) {
       field.dispatchEvent(new CustomEvent('__lanternsubmit', { bubbles: true, composed: true }));
     }
   }
 
-  function setText(value) {
+  function setText(value, submit) {
     if (!focusTarget) return;
-    if (focusTarget.win) send(focusTarget.win, { t: 'setText', value });
-    else if (focusTarget.el.isConnected) applyText(focusTarget.el, value);
+    if (focusTarget.win) send(focusTarget.win, { t: 'setText', value, submit });
+    else if (focusTarget.el.isConnected) applyText(focusTarget.el, value, submit);
   }
 
   function requestChoice(select) {
@@ -1117,7 +1116,7 @@
       switch (data.t) {
         case 'click': clickAt(data.x, data.y); break;
         case 'hover': hoverAt(data.x, data.y); break;
-        case 'setText': setText(data.value); break;
+        case 'setText': setText(data.value, data.submit); break;
         case 'choose': choose(data.index); break;
         case 'media': controlMedia(data.action, data.value); break;
         case 'stageInside': enterTheater(null, { notifyParent: false }); break;

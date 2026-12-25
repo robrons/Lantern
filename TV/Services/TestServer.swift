@@ -16,7 +16,8 @@ final class TestServer {
     private var listener: NWListener?
 
     func start() {
-        guard Self.isEnabled, listener == nil, let port = NWEndpoint.Port(rawValue: 8765) else { return }
+        let portNumber = ProcessInfo.processInfo.environment["LANTERN_DEBUG_PORT"] ?? "8765"
+        guard Self.isEnabled, listener == nil, let port = NWEndpoint.Port(portNumber) else { return }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let listener: NWListener

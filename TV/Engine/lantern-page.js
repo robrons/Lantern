@@ -148,8 +148,8 @@
       Object.defineProperty(keyEvent, 'charCode', { get: () => (type === 'keypress' ? 13 : 0) });
       return keyEvent;
     };
-    const handled = !field.dispatchEvent(key('keydown'));
-    field.dispatchEvent(key('keypress'));
+    // A site can handle Enter itself on either event. Don't submit a second time.
+    const handled = !field.dispatchEvent(key('keydown')) || !field.dispatchEvent(key('keypress'));
     field.dispatchEvent(key('keyup'));
     if (!handled && field.form) {
       try { field.form.requestSubmit(); } catch (e) { field.form.submit(); }
