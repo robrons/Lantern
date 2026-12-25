@@ -45,21 +45,31 @@ enum PageScripts {
 }
 
 enum ContentRules {
-    /// Blocks every request to the domains in blocked-domains.txt, and their subdomains.
-    static let blockedDomains: String = {
+    /// The ad and pop-up networks in blocked-domains.txt.
+    private static let adDomains: Set<String> = {
         guard let url = Bundle.main.url(forResource: "blocked-domains", withExtension: "txt"),
               let list = try? String(contentsOf: url, encoding: .utf8)
-        else { return "[]" }
-        let rules: [[String: Any]] = list.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-            .map { domain in
-                let pattern = NSRegularExpression.escapedPattern(for: domain.lowercased())
-                return [
-                    "trigger": ["url-filter": "^[a-z]+://([^/:]+\\.)?\(pattern)[:/]"],
-                    "action": ["type": "block"],
-                ]
-            }
+        else { return [] }
+        return Set(list.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") })
+    }()
+
+    /// Whether `host` is one of those domains, or a subdomain of one.
+    static func blocks(host: String) -> Bool {
+        let labels = host.lowercased().split(separator: ".")
+        return labels.indices.contains { adDomains.contains(labels[$0...].joined(separator: ".")) }
+    }
+
+    /// Blocks every request to those domains and their subdomains.
+    static let blockedDomains: String = {
+        let rules: [[String: Any]] = adDomains.sorted().map { domain in
+            let pattern = NSRegularExpression.escapedPattern(for: domain)
+            return [
+                "trigger": ["url-filter": "^[a-z]+://([^/:]+\\.)?\(pattern)[:/]"],
+                "action": ["type": "block"],
+            ]
+        }
         let data = (try? JSONSerialization.data(withJSONObject: rules)) ?? Data("[]".utf8)
         return String(decoding: data, as: UTF8.self)
     }()

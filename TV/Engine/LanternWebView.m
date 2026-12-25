@@ -18,6 +18,9 @@ static const CFTimeInterval LanternClickWindow = 2;
 /// How long after a click a PDF the page shows in a frame counts as the document you opened. The
 /// page may have to fetch it first.
 static const CFTimeInterval LanternOpenDocumentWindow = 10;
+/// How long after a click a page may still open an empty window. Nothing shows until the window
+/// goes somewhere Lantern allows.
+static const CFTimeInterval LanternBlankWindowDelay = 10;
 
 // Rendering milestones the engine can report (_WKRenderingProgressEvents in WebKit's private
 // headers): a page brought back from saved state has drawn most of what it showed before, and
@@ -575,6 +578,8 @@ static NSMapTable *LanternOwnersByEngine(void) {
     /// somewhere; and, in that window, the page that opened it.
     LanternWebView *_blankWindow;
     __weak LanternWebView *_blankWindowOpener;
+    /// Whether this is a window a page opened, which borrows that page's script message handler.
+    BOOL _isPopup;
 }
 
 + (NSArray<NSString *> *)observedKeys {
@@ -724,6 +729,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
     self.backgroundColor = UIColor.blackColor;
     _bridge = [LanternWebViewBridge new];
     _bridge.owner = self;
+    _isPopup = YES;
     _scriptWorld = opener->_scriptWorld;
     _userContent = opener->_userContent;
     self.desktopUserAgent = opener.desktopUserAgent;
@@ -782,6 +788,11 @@ static NSMapTable *LanternOwnersByEngine(void) {
     }
     LanternSetObject(_engine, @"setNavigationDelegate:", nil);
     LanternSetObject(_engine, @"setUIDelegate:", nil);
+    // The page that opened this window still needs the handler: without it Lantern stops hearing
+    // about that page's clicks and text fields.
+    if (_isPopup) {
+        return;
+    }
     id configuration = LanternGet(_engine, @"configuration");
     id userContent = LanternGet(configuration, @"userContentController");
     if ([userContent respondsToSelector:NSSelectorFromString(@"removeAllScriptMessageHandlers")]) {
@@ -1098,7 +1109,6 @@ static id LanternRuleListStore(void) {
         _lastClickedPage = LanternGet(_engine, @"URL");
         id link = body[@"href"];
         _lastClickedLink = [link isKindOfClass:NSString.class] ? link : nil;
-        return;
     }
     [self.delegate webView:self didReceiveMessage:body];
 }
@@ -1177,10 +1187,11 @@ static id LanternRuleListStore(void) {
     return link != nil && [LanternWithoutFragment(link) isEqualToString:LanternWithoutFragment(url)];
 }
 
-/// Pages often open an empty window as you click and send it to a document once it's ready
-/// (a PDF they make, say). The window waits out of sight to see where it goes.
+/// Pages often open an empty window as you click and send it on once they know where (to a PDF
+/// they make, or a sign-in page). The window waits out of sight to see where it goes. The page may
+/// ask its server something before it even opens the window, so allow it some time.
 - (id)bridgeOpenBlankWindowWithConfiguration:(id)configuration {
-    if (![self bridgeClickedRecently]) {
+    if (CACurrentMediaTime() - _lastClickTime > LanternBlankWindowDelay) {
         return nil;
     }
     LanternWebView *window = [[LanternWebView alloc] initPopupWithFrame:self.bounds configuration:configuration opener:self];

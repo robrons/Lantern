@@ -117,6 +117,8 @@ final class BrowserViewController: UIViewController {
     private var popup: LanternWebView?
     private let popupBackdrop = UIView()
     private let popupTitle = UILabel()
+    /// A pop-up just blocked, which clicking the same thing again opens.
+    private var blockedPopup = BlockedPopup()
     /// The page the remote is working in: an open pop-up, otherwise the main page.
     private var activeWeb: LanternWebView? { popup ?? web }
 
@@ -302,6 +304,8 @@ final class BrowserViewController: UIViewController {
             pendingURL = url
             return
         }
+        // A window left open would cover the new page.
+        closePopup()
         hideToolbar()
         if inTheater { setTheater(false) }
         if tabs.isEmpty || (openNextInNewTab && tabs.count < Self.maxTabs) {
@@ -1649,8 +1653,16 @@ final class BrowserViewController: UIViewController {
                 verificationNoticePage = page
                 toast.show("Clicks can\u{2019}t pass \u{201C}verify you\u{2019}re human\u{201D} checks; they need a real touch. Some pass on their own after a few seconds. Press Back to leave the page.", for: 8)
             }
+        case "clicking":
+            blockedPopup.noteClick(again: body["again"] as? Bool == true)
         case "popupBlocked":
-            toast.show("Blocked a pop-up", for: 2)
+            // Lantern shows one window at a time, so one opened by a window can't be offered.
+            if popup == nil, let url = (body["url"] as? String).flatMap(URL.init(string:)), let host = url.host,
+               blockedPopup.noteBlocked(url) {
+                toast.show("Blocked a pop-up from \(host). Click again to open it.", for: 5)
+            } else {
+                toast.show("Blocked a pop-up", for: 2)
+            }
         case "adBlocked":
             toast.show("Blocked a jump to an ad page", for: 2)
         case "cantOpen":
@@ -1969,7 +1981,8 @@ extension BrowserViewController: LanternWebViewDelegate {
     }
 
     func webView(_ webView: LanternWebView, shouldOpenPopupFor url: URL) -> Bool {
-        webView === web && popup == nil && PopupPolicy.allows(url, openedFrom: webView.url)
+        webView === web && popup == nil
+            && (PopupPolicy.allows(url, openedFrom: webView.url) || blockedPopup.allows(url))
     }
 
     func webView(_ webView: LanternWebView, shouldBlockURL url: URL, mainFrame isMainFrame: Bool) -> Bool {
@@ -1999,6 +2012,7 @@ extension BrowserViewController: LanternWebViewDelegate {
     }
 
     func webView(_ webView: LanternWebView, didOpenPopup newPopup: LanternWebView) {
+        blockedPopup = BlockedPopup()
         showPopup(newPopup)
     }
 

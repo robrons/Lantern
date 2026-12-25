@@ -259,6 +259,17 @@
     return double;
   }
 
+  // Clicking the same thing again opens a window Lantern blocked the first time. Pages often
+  // redraw a button once it's clicked, so the same spot counts too.
+  let lastClicked = null;
+
+  function isSameAsLastClick(el, x, y) {
+    const again = lastClicked !== null && (lastClicked.el === el
+      || (Math.abs(lastClicked.x - x) < 30 && Math.abs(lastClicked.y - y) < 30));
+    lastClicked = { el, x, y };
+    return again;
+  }
+
   /// The address of the link `el` is in, if it's in one.
   function linkOf(el) {
     for (let e = el; e && e.nodeType === 1; e = parentOf(e)) {
@@ -280,8 +291,9 @@
       return 'none';
     }
     markUserAction();
-    // Lantern opens a window this click makes the page open, if it's the link you clicked.
-    post({ type: 'clicking', href: linkOf(el) });
+    // Lantern opens a window this click makes the page open, if it's the link you clicked or
+    // you're clicking again to open one it blocked.
+    post({ type: 'clicking', href: linkOf(el), again: isSameAsLastClick(el, target.x, target.y) });
     const x = target.x;
     const y = target.y;
 
