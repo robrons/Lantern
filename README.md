@@ -67,7 +67,7 @@ Finding subtitles uses the [OpenSubtitles.com API](https://www.opensubtitles.com
 
 - `TV/Engine/LanternWebView` loads WebKit at runtime and hosts a `WKWebView` through the Objective-C runtime. It's the only place that touches the engine.
 - `TV/Engine/lantern-isolated.js` runs in a private script world in every frame. It turns pointer positions into mouse events and clicks, finds what's clickable near the pointer, handles text fields and lists, and hands videos to the native player. Frames talk to each other with `postMessage` and a per-launch token.
-- `TV/Engine/lantern-page.js` runs in the page's own world and turns the page's fullscreen requests into the app's full screen.
+- `TV/Engine/lantern-page.js` runs in the page's own world and turns the page's fullscreen requests into the app's full screen. It also has ElevenReader play its speech with the engine's own decoder and hands it over a little at a time: page code runs about ten times slower on the TV than on a Mac, and ElevenReader otherwise unpacks far more speech than fits in memory.
 - `TV/Browser` holds the browser screen, the pointer, the menu and the native player; `TV/Home` holds the home screen.
 - The engine's own PDF viewer doesn't work on tvOS (it took the app down with it), so `TV/Browser/PDFViewer.swift` shows PDFs as a page in Lantern's own `lantern:` scheme: it downloads the file with the page's sign-ins and lists its pages, each split out as a one-page PDF that the engine draws like a picture.
 

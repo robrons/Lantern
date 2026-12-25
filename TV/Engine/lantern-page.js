@@ -22,11 +22,147 @@
     }
   } catch (e) {}
 
-  let fullscreenElement = null;
-
   const define = (proto, name, value) => {
     try { Object.defineProperty(proto, name, { value, configurable: true, writable: true }); } catch (e) {}
   };
+
+  // ElevenReader decodes the speech it plays with a decoder of its own, on the page itself. Page
+  // code runs about ten times slower on the TV than in Safari on a Mac (tvOS doesn't let it be
+  // compiled), so each 50 seconds of speech froze the page for about two. Its server also sends
+  // speech far faster than you listen, whether or not the page wants more, and the page unpacked
+  // all of it: hundreds of megabytes within two minutes, until tvOS stopped the page.
+  if (/(^|\.)elevenreader\.io$/.test(location.hostname)) {
+    // Without its decoder, ElevenReader uses the engine's, which is fast and doesn't hold up the page.
+    const fetchNow = window.fetch;
+    window.fetch = function (resource) {
+      if (String((resource && resource.url) || resource).includes('/third-party/minimp3.wasm')) {
+        return Promise.reject(new TypeError('Not available on this device.'));
+      }
+      return Reflect.apply(fetchNow, this, arguments);
+    };
+    paceSpeech();
+  }
+
+  /// Hands ElevenReader its speech one piece at a time, as it asks for it, and holds the rest as it
+  /// arrived, about a tenth of the size. ElevenReader sends its listening position after each piece
+  /// if it has less than a minute of speech ready, and otherwise once that's the case.
+  function paceSpeech() {
+    // About ten minutes of speech. Past that the connection is closed, and ElevenReader opens a
+    // new one, from where it got to, once it has used what's held.
+    const HELD_LIMIT = 16e6;
+    // ElevenReader asks for more straight after a stream's first piece. If it never does, it no
+    // longer works this way, so nothing is held back.
+    const FIRST_ASK_TIME = 15000;
+
+    const streams = new WeakMap();
+    const proto = WebSocket.prototype;
+    const setters = {};
+    const sendNow = proto.send;
+    const call = (stream, type, event) => {
+      if (typeof stream[type] === 'function') stream[type].call(stream.socket, event);
+    };
+
+    const handOver = (stream) => {
+      while (stream.held.length) {
+        const { event, waits } = stream.held[0];
+        if (waits && !stream.wantsMore) return;
+        stream.held.shift();
+        stream.size -= event.data.length;
+        if (waits && !stream.unpaced) {
+          stream.wantsMore = false;
+          if (!stream.hasAsked && !stream.firstAsk) {
+            stream.firstAsk = setTimeout(() => {
+              if (stream.hasAsked) return;
+              stream.unpaced = stream.wantsMore = true;
+              handOver(stream);
+            }, FIRST_ASK_TIME);
+          }
+        }
+        call(stream, 'onmessage', event);
+      }
+      if (stream.closed && stream.wantsMore) {
+        const event = stream.closed;
+        stream.closed = null;
+        call(stream, 'onclose', event);
+      }
+    };
+
+    const receive = {
+      onmessage: (stream, event) => {
+        if (!stream.onmessage) return;
+        const text = typeof event.data === 'string' ? event.data : '';
+        // What a message is comes before its (long) speech.
+        const start = text.slice(0, 500);
+        if (!text || /"type"\s*:\s*"soundscape"/.test(start)) {
+          call(stream, 'onmessage', event);
+          return;
+        }
+        const waits = /"audio"\s*:\s*"[^"]/.test(text) && !/"isFinal"\s*:\s*true/.test(start);
+        stream.held.push({ event, waits });
+        stream.size += text.length;
+        handOver(stream);
+        if (stream.size > HELD_LIMIT) stream.socket.close();
+      },
+      onclose: (stream, event) => {
+        stream.closed = event;
+        handOver(stream);
+      },
+      // A connection lost while there's speech in hand isn't a problem yet. It closes next, and
+      // ElevenReader hears about that when it wants more.
+      onerror: (stream, event) => {
+        if (!stream.held.length && stream.wantsMore) call(stream, 'onerror', event);
+      },
+    };
+
+    for (const type of Object.keys(receive)) {
+      const native = Object.getOwnPropertyDescriptor(proto, type);
+      setters[type] = native.set;
+      Object.defineProperty(proto, type, {
+        configurable: true,
+        enumerable: native.enumerable,
+        get() {
+          const stream = streams.get(this);
+          return stream ? stream[type] || null : native.get.call(this);
+        },
+        set(handler) {
+          if (!/\/reader\/reads\/stream\//.test(this.url)) {
+            native.set.call(this, handler);
+            return;
+          }
+          let stream = streams.get(this);
+          if (!stream) {
+            stream = { socket: this, held: [], size: 0, wantsMore: true };
+            streams.set(this, stream);
+            for (const each of Object.keys(receive)) {
+              setters[each].call(this, (event) => receive[each](stream, event));
+            }
+          }
+          stream[type] = handler;
+          // ElevenReader is done with this stream.
+          if (type === 'onmessage' && !handler) {
+            stream.held = [];
+            stream.size = 0;
+            stream.wantsMore = true;
+            clearTimeout(stream.firstAsk);
+          }
+        },
+      });
+    }
+
+    define(proto, 'send', function (data) {
+      const stream = streams.get(this);
+      if (stream && typeof data === 'string' && data.includes('"listening_position"')) {
+        stream.hasAsked = true;
+        stream.wantsMore = true;
+        // Once the page has finished with what it's doing now.
+        setTimeout(() => handOver(stream), 0);
+      }
+      return Reflect.apply(sendNow, this, arguments);
+    });
+  }
+
+  let fullscreenElement = null;
+
   const getter = (proto, name, get) => {
     try { Object.defineProperty(proto, name, { get, configurable: true }); } catch (e) {}
   };
