@@ -31,6 +31,8 @@ NS_SWIFT_UI_ACTOR
 - (void)webViewStateDidChange:(LanternWebView *)webView;
 - (void)webView:(LanternWebView *)webView didFinishLoading:(nullable NSURL *)url;
 - (void)webView:(LanternWebView *)webView didFailWithError:(NSError *)error;
+/// The page started or stopped making sound (see `playingAudio`).
+- (void)webViewPlayingAudioDidChange:(LanternWebView *)webView;
 /// A message posted by lantern.js from any frame.
 - (void)webView:(LanternWebView *)webView didReceiveMessage:(id)body;
 /// A page called alert() or confirm().
@@ -91,6 +93,8 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly, nullable) NSString *title;
 @property (nonatomic, readonly, getter=isLoading) BOOL loading;
 @property (nonatomic, readonly) double estimatedProgress;
+/// Whether the page is making sound you can hear, from a video, an audio player or a script.
+@property (nonatomic, readonly, getter=isPlayingAudio) BOOL playingAudio;
 @property (nonatomic, readonly) BOOL canGoBack;
 @property (nonatomic, readonly) BOOL canGoForward;
 @property (nonatomic) CGFloat pageZoom;

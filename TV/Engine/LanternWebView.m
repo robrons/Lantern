@@ -11,6 +11,7 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 
 static NSString * const LanternMessageHandlerName = @"lantern";
 static void *LanternKVOContext = &LanternKVOContext;
+static NSString * const LanternPlayingAudioKey = @"_isPlayingAudio";
 NSString * const LanternOwnScheme = @"lantern";
 
 /// How long after a click a window the page opens counts as something you asked for.
@@ -583,7 +584,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
 }
 
 + (NSArray<NSString *> *)observedKeys {
-    return @[@"title", @"URL", @"loading", @"estimatedProgress", @"canGoBack", @"canGoForward"];
+    return @[@"title", @"URL", @"loading", @"estimatedProgress", @"canGoBack", @"canGoForward", LanternPlayingAudioKey];
 }
 
 + (BOOL)isEngineAvailable {
@@ -808,6 +809,10 @@ static NSMapTable *LanternOwnersByEngine(void) {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
         return;
     }
+    if ([keyPath isEqualToString:LanternPlayingAudioKey]) {
+        [self.delegate webViewPlayingAudioDidChange:self];
+        return;
+    }
     [self.delegate webViewStateDidChange:self];
 }
 
@@ -824,6 +829,10 @@ static NSMapTable *LanternOwnersByEngine(void) {
 
 - (BOOL)isLoading {
     return LanternGetBool(_engine, @"isLoading");
+}
+
+- (BOOL)isPlayingAudio {
+    return LanternGetBool(_engine, LanternPlayingAudioKey);
 }
 
 - (double)estimatedProgress {

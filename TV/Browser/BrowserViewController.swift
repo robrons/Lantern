@@ -122,6 +122,11 @@ final class BrowserViewController: UIViewController {
     /// The page the remote is working in: an open pop-up, otherwise the main page.
     private var activeWeb: LanternWebView? { popup ?? web }
 
+    /// How long the screen stays on after a page goes quiet, so a pause between chapters, or
+    /// while more of an audiobook loads, doesn't bring up the screen saver.
+    private static let quietTime: TimeInterval = 60
+    private var quietWork: DispatchWorkItem?
+
     // Presses the browser has taken charge of, so their release is handled here too.
     private var ownedPresses = Set<ObjectIdentifier>()
     private var clickPoint: CGPoint?
@@ -483,6 +488,7 @@ final class BrowserViewController: UIViewController {
         page.delegate = nil
         page.removeFromSuperview()
         tab.web = nil
+        updateScreenSaver()
     }
 
     /// The TV is running low on memory: unload every tab that isn't on screen.
@@ -815,6 +821,7 @@ final class BrowserViewController: UIViewController {
     private func closePopup() {
         guard let closing = popup else { return }
         popup = nil
+        updateScreenSaver()
         resetPageWork()
         hideTargetOutline()
         scheduleHover(after: 0.3)
@@ -1629,6 +1636,25 @@ final class BrowserViewController: UIViewController {
         web?.loadURL(url)
     }
 
+    // MARK: Screen saver
+
+    /// Holds off the screen saver while a page is making sound. tvOS counts only the remote as
+    /// using the TV, so it would cover a page you're following as it's read aloud. Apple's own
+    /// player does this for full-screen video.
+    private func updateScreenSaver() {
+        quietWork?.cancel()
+        quietWork = nil
+        let app = UIApplication.shared
+        if web?.isPlayingAudio == true || popup?.isPlayingAudio == true {
+            app.isIdleTimerDisabled = true
+            return
+        }
+        guard app.isIdleTimerDisabled else { return }
+        let work = DispatchWorkItem { app.isIdleTimerDisabled = false }
+        quietWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quietTime, execute: work)
+    }
+
     // MARK: Messages from the page
 
     private func handle(message body: [String: Any]) {
@@ -1846,7 +1872,7 @@ extension BrowserViewController {
         if command["toolbar"] as? String == "hide" {
             hideToolbar()
         }
-        reply("pageMB \((web?.pageMemoryFootprint ?? 0) / 1_048_576) presented \(presentedViewController.map { String(describing: type(of: $0)) } ?? "none") outline \(targetOutline.alpha > 0) toolbar \(toolbarVisible) theater \(inTheater) media \(mediaSeen) pointer \(pointerPosition) style \(pointer.style)")
+        reply("pageMB \((web?.pageMemoryFootprint ?? 0) / 1_048_576) presented \(presentedViewController.map { String(describing: type(of: $0)) } ?? "none") outline \(targetOutline.alpha > 0) toolbar \(toolbarVisible) theater \(inTheater) media \(mediaSeen) sound \(web?.isPlayingAudio ?? false) screenStaysOn \(UIApplication.shared.isIdleTimerDisabled) pointer \(pointerPosition) style \(pointer.style)")
     }
 }
 
@@ -1905,6 +1931,10 @@ extension BrowserViewController: LanternWebViewDelegate {
             toolbarModel.canGoForward = webView.canGoForward
             toolbarModel.isLoading = loading
         }
+    }
+
+    func webViewPlayingAudioDidChange(_ webView: LanternWebView) {
+        updateScreenSaver()
     }
 
     func webView(_ webView: LanternWebView, didFinishLoading url: URL?) {

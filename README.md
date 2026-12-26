@@ -21,6 +21,7 @@ tvOS ships Safari's web engine but doesn't let apps use it. Web loads it anyway 
 - **Sign-in windows, without ad pop-ups.** "Sign in with Google" and similar windows open over the page and stay connected to it, so sign-ins complete and the window closes itself. A window a script opens as you click a link (or a PDF) opens in place like the link; other windows opened by scripts are blocked, but clicking the same thing again opens them. Requests to common ad and pop-under networks are always blocked by WebKit content rules, including redirects that try to jump to an ad page. Links that wait for blocked analytics to count the click still go.
 - **Home screen.** Favorites, recently visited sites with page snapshots, a Continue tile, and full history.
 - **Per-site settings.** Each site remembers its zoom and whether to show the desktop or mobile version. YouTube and LinkedIn default to mobile, which the TV handles better.
+- **Screen stays on while you listen.** While a page plays sound, such as an audiobook you're reading along with, the screen saver stays away. It comes back as usual once the page has been quiet for a minute.
 - **Stays responsive.** Web never queues work onto a slow page. If a page freezes, Back, Home and Reload shut it down and carry on.
 
 ![The menu](docs/menu.png)
