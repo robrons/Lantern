@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import OSLog
 
 /// Lets the simulator be driven from the Mac during testing: opening pages, simulated remote
 /// presses and running page scripts. It only starts when Lantern is launched with LANTERN_DEBUG=1,
@@ -35,6 +36,15 @@ final class TestServer {
         }
         listener.start(queue: .main)
         self.listener = listener
+    }
+
+    /// What Lantern's own process, and WebKit in it, logged since `start`.
+    nonisolated static func log(since start: Date, containing text: String) -> [String] {
+        guard let store = try? OSLogStore(scope: .currentProcessIdentifier),
+              let entries = try? store.getEntries(at: store.position(date: start)) else { return ["no log"] }
+        return entries.compactMap { $0 as? OSLogEntryLog }
+            .filter { $0.date >= start && (text.isEmpty || $0.composedMessage.contains(text)) }
+            .map { "[\($0.category)] \($0.composedMessage.prefix(300))" }
     }
 
     private func accept(_ connection: NWConnection) {
@@ -79,6 +89,11 @@ final class TestServer {
             onCommand?(body) { result in
                 send(.json(["result": result.map { "\($0)" } ?? NSNull()]))
             }
+        case ("POST", "/stop"):
+            // Closes the port without relaunching, so the page on screen stays as it is.
+            send(.json(["ok": true]))
+            listener?.cancel()
+            listener = nil
         default:
             send(.text("Not found", status: 404))
         }

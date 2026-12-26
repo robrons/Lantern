@@ -12,6 +12,9 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 static NSString * const LanternMessageHandlerName = @"lantern";
 static void *LanternKVOContext = &LanternKVOContext;
 static NSString * const LanternPlayingAudioKey = @"_isPlayingAudio";
+static NSString * const LanternContentOffsetKey = @"contentOffset";
+/// How long a page must be still before its scrolling counts as over.
+static const NSTimeInterval LanternScrollSettleTime = 0.3;
 NSString * const LanternOwnScheme = @"lantern";
 
 /// How long after a click a window the page opens counts as something you asked for.
@@ -591,6 +594,8 @@ static NSMapTable *LanternOwnersByEngine(void) {
 
 @implementation LanternWebView {
     UIView *_engine;
+    CFTimeInterval _lastScrollTime;
+    BOOL _waitingForScrollToEnd;
     LanternWebViewBridge *_bridge;
     id _scriptWorld;
     id _userContent;
@@ -807,6 +812,42 @@ static NSMapTable *LanternOwnersByEngine(void) {
     for (NSString *key in [LanternWebView observedKeys]) {
         [engine addObserver:self forKeyPath:key options:0 context:LanternKVOContext];
     }
+    [scrollView addObserver:self forKeyPath:LanternContentOffsetKey options:0 context:LanternKVOContext];
+}
+
+/// Tells WebKit once a page has stopped scrolling.
+///
+/// WebKit draws ahead of a moving page, further ahead the longer it has been moving. When a page
+/// scrolls itself smoothly, tvOS never sends the update that says it stopped, so WebKit goes on
+/// drawing an 8 MB strip every second, dozens of screens past the text, until tvOS kills the page
+/// for using too much memory. Books in ElevenReader do this each time they scroll to follow the
+/// voice. Sending the update again once the page is still ends the drawing and frees the strips.
+- (void)pageScrolled {
+    _lastScrollTime = CACurrentMediaTime();
+    if (!_waitingForScrollToEnd) {
+        _waitingForScrollToEnd = YES;
+        [self checkScrollEndedAfter:LanternScrollSettleTime];
+    }
+}
+
+- (void)checkScrollEndedAfter:(NSTimeInterval)delay {
+    __weak LanternWebView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LanternWebView *view = weakSelf;
+        if (view == nil) {
+            return;
+        }
+        NSTimeInterval left = view->_lastScrollTime + LanternScrollSettleTime - CACurrentMediaTime();
+        if (left > 0) {
+            [view checkScrollEndedAfter:left];
+            return;
+        }
+        view->_waitingForScrollToEnd = NO;
+        SEL update = NSSelectorFromString(@"_scheduleVisibleContentRectUpdate");
+        if ([view->_engine respondsToSelector:update]) {
+            ((void (*)(id, SEL))objc_msgSend)(view->_engine, update);
+        }
+    });
 }
 
 - (UIView *)engineView {
@@ -820,6 +861,7 @@ static NSMapTable *LanternOwnersByEngine(void) {
     for (NSString *key in [LanternWebView observedKeys]) {
         [_engine removeObserver:self forKeyPath:key context:LanternKVOContext];
     }
+    [self.scrollView removeObserver:self forKeyPath:LanternContentOffsetKey context:LanternKVOContext];
     LanternSetObject(_engine, @"setNavigationDelegate:", nil);
     LanternSetObject(_engine, @"setUIDelegate:", nil);
     // The page that opened this window still needs the handler: without it Lantern stops hearing
@@ -840,6 +882,10 @@ static NSMapTable *LanternOwnersByEngine(void) {
                        context:(void *)context {
     if (context != LanternKVOContext) {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    if ([keyPath isEqualToString:LanternContentOffsetKey]) {
+        [self pageScrolled];
         return;
     }
     if ([keyPath isEqualToString:LanternPlayingAudioKey]) {

@@ -1869,6 +1869,38 @@ extension BrowserViewController {
             presentedViewController?.dismiss(animated: true)
             return reply("dismissed")
         }
+        if let text = command["log"] as? String {
+            // Test-only: what WebKit logs in the next second that contains `text`. A page that
+            // starts loading an address logs its memory ("_mb"), even on a real Apple TV.
+            let start = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                DispatchQueue.global().async {
+                    let lines = TestServer.log(since: start, containing: text)
+                    DispatchQueue.main.async { reply(lines.joined(separator: "\n")) }
+                }
+            }
+            return
+        }
+        if command["layers"] != nil, let root = web?.layer {
+            // Test-only: every drawn layer of the page, largest first, with roughly how many
+            // megabytes its picture takes.
+            var found: [(Double, String)] = []
+            func visit(_ layer: CALayer, _ depth: Int, _ path: String) {
+                let name = layer.name ?? String(describing: type(of: layer))
+                if layer.contents != nil {
+                    let scale = layer.contentsScale
+                    let size = layer.bounds.size
+                    let bytes = Double(size.width * size.height * scale * scale * 4) / 1_048_576
+                    let spot = layer.convert(layer.bounds, to: root)
+                    found.append((bytes, String(format: "%.1f MB %.0fx%.0f @%.2f at %.0f,%.0f ", bytes, size.width, size.height, scale, spot.minX, spot.minY) + path + "/" + name))
+                }
+                for child in layer.sublayers ?? [] { visit(child, depth + 1, String((path + "/" + name).suffix(110))) }
+            }
+            visit(root, 0, "")
+            let total = found.reduce(0) { $0 + $1.0 }
+            found.sort { $0.0 > $1.0 }
+            return reply(String(format: "%d drawn layers, %.0f MB\n", found.count, total) + found.prefix(60).map(\.1).joined(separator: "\n"))
+        }
         if command["toolbar"] as? String == "hide" {
             hideToolbar()
         }
