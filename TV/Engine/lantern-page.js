@@ -41,6 +41,7 @@
       return Reflect.apply(fetchNow, this, arguments);
     };
     paceSpeech();
+    stretchAhead();
   }
 
   /// Hands ElevenReader its speech one piece at a time, as it asks for it, and holds the rest as it
@@ -159,6 +160,279 @@
       }
       return Reflect.apply(sendNow, this, arguments);
     });
+  }
+
+  /// ElevenReader keeps its voice's pitch at other speeds by reshaping the sound as it plays, with
+  /// page code on the engine's sound thread. That thread has under 3 ms for each bit of sound, and
+  /// on the TV the work often takes 10, so at any speed but 1x the voice crackled: 2 to 5% of it
+  /// was lost. Here the same code runs in a worker, seconds ahead of the voice, and the engine
+  /// plays the result by itself.
+  function stretchAhead() {
+    if (typeof AudioWorkletNode === 'undefined' || typeof Worker === 'undefined') return;
+    // How the sound is prepared: a short piece first so the voice starts soon, then longer ones.
+    const FIRST_PIECE = 0.25;
+    const LONGEST_PIECE = 1;
+    const AHEAD = 8;
+    // Time for a piece to reach the engine before it's due.
+    const MARGIN = 0.03;
+
+    // A worker that's ready for the sound its page is about to set up.
+    let spare = null;
+    const voices = new WeakMap();
+    const native = AudioBufferSourceNode.prototype;
+    const connectNow = native.connect;
+    const addNow = AudioWorklet.prototype.addModule;
+
+    // ElevenReader loads its code into the sound thread, then makes a node that runs it. It gets a
+    // plain node with the same controls instead. If the worker can't start, nothing changes.
+    define(AudioWorklet.prototype, 'addModule', async function (url) {
+      if (/\/scripts\/sonic-worklet\.js$/.test(String(url))) {
+        try {
+          const worker = await openStretcher(new URL(url, location.href).href);
+          if (spare) spare.worker.terminate();
+          spare = { worker, worklet: this };
+          return undefined;
+        } catch (e) {}
+      }
+      return Reflect.apply(addNow, this, arguments);
+    });
+    window.AudioWorkletNode = new Proxy(AudioWorkletNode, {
+      construct(target, args, newTarget) {
+        if (args[1] !== 'sonic-processor' || !spare || spare.worklet !== args[0].audioWorklet) {
+          return Reflect.construct(target, args, newTarget);
+        }
+        const { worker } = spare;
+        spare = null;
+        return openVoice(args[0], worker);
+      },
+    });
+    define(native, 'connect', function (destination) {
+      if (voices.has(destination)) follow(this, voices.get(destination));
+      return Reflect.apply(connectNow, this, arguments);
+    });
+
+    function openStretcher(url) {
+      return new Promise((resolve, reject) => {
+        const code = URL.createObjectURL(new Blob([`(${stretcher})(${JSON.stringify(url)})`], { type: 'text/javascript' }));
+        const worker = new Worker(code);
+        const fail = () => { worker.terminate(); reject(new Error('No stretcher')); };
+        const timer = setTimeout(fail, 5000);
+        worker.onerror = fail;
+        worker.onmessage = (event) => {
+          clearTimeout(timer);
+          URL.revokeObjectURL(code);
+          worker.onerror = null;
+          if (event.data.loaded) resolve(worker);
+          else fail();
+        };
+      });
+    }
+
+    /// Runs in the worker: stands in for the sound thread, around ElevenReader's own code.
+    function stretcher(url) {
+      const CHUNK = 128;
+      let Processor = null;
+      let processor = null;
+      let short = false;
+      let made = 0;
+      self.AudioWorkletProcessor = class {
+        constructor() { this.port = { onmessage: null, postMessage: (reply) => self.postMessage({ reply }) }; }
+      };
+      self.registerProcessor = (name, type) => { Processor = type; };
+      try { importScripts(url); } catch (e) {}
+      self.postMessage({ loaded: !!Processor });
+
+      self.onmessage = ({ data }) => {
+        if (data.control) {
+          if (!processor) {
+            self.sampleRate = data.sampleRate;
+            processor = new Processor();
+            // It plays a moment of silence when it hasn't enough sound yet. There's no hurry here,
+            // so that's left out instead.
+            if (processor._outputSilence) processor._outputSilence = () => { short = true; };
+          }
+          processor.port.onmessage({ data: data.control });
+          return;
+        }
+        const { channels, start, step, pitch, count, total, first, last } = data;
+        if (first) {
+          processor.port.onmessage({ data: { type: 'reset' } });
+          made = 0;
+        }
+        const pieces = channels.map(() => new Float32Array(Math.min(total - made, last ? total : count + CHUNK * 64)));
+        const parameters = { pitch: new Float32Array([pitch]) };
+        const input = channels.map(() => new Float32Array(CHUNK));
+        const output = channels.map(() => new Float32Array(CHUNK));
+        let size = 0;
+        // The end of the sound comes out once a little silence has gone in after it.
+        for (let done = 0; size < pieces[0].length && done < count + (last ? CHUNK * 64 : 0); done += CHUNK) {
+          channels.forEach((samples, c) => {
+            for (let i = 0; i < CHUNK; i++) {
+              const at = start + (done + i) * step;
+              const before = Math.floor(at);
+              const a = samples[before] || 0;
+              input[c][i] = a + ((samples[before + 1] || 0) - a) * (at - before);
+            }
+          });
+          short = false;
+          processor.process([input], [output], parameters);
+          if (short) continue;
+          const room = Math.min(CHUNK, pieces[0].length - size);
+          pieces.forEach((piece, c) => piece.set(room < CHUNK ? output[c].subarray(0, room) : output[c], size));
+          size += room;
+        }
+        if (last) size = pieces[0].length;
+        made += size;
+        const ready = pieces.map((piece) => piece.slice(0, size));
+        self.postMessage({ ready }, ready.map((piece) => piece.buffer));
+      };
+    }
+
+    /// The node ElevenReader connects its voice to, in place of the one that reshaped it.
+    function openVoice(context, worker) {
+      const node = context.createGain();
+      const voice = { context, worker, node, runs: [], waiting: null };
+      const port = {
+        onmessage: null,
+        postMessage(control, transfer) {
+          // Every run starts afresh anyway.
+          if (control.type !== 'reset') worker.postMessage({ control, sampleRate: context.sampleRate }, transfer || []);
+        },
+      };
+      const pitch = { value: 1 };
+      define(node, 'port', port);
+      define(node, 'parameters', { get: (name) => (name === 'pitch' ? pitch : undefined) });
+      define(node, 'disconnect', function () {
+        worker.terminate();
+        return Reflect.apply(AudioNode.prototype.disconnect, this, arguments);
+      });
+      worker.onmessage = ({ data }) => {
+        if (data.reply) {
+          if (port.onmessage) port.onmessage({ data: data.reply });
+          return;
+        }
+        const run = voice.waiting;
+        voice.waiting = null;
+        if (!run.stopped && data.ready[0].length) {
+          const buffer = context.createBuffer(data.ready.length, data.ready[0].length, context.sampleRate);
+          data.ready.forEach((samples, c) => buffer.copyToChannel(samples, c));
+          schedule(voice, run, buffer, 0, buffer.length);
+          run.made += buffer.length;
+        }
+        if (run.made >= run.total) run.complete = true;
+        prepare(voice);
+      };
+      voices.set(node, voice);
+      return node;
+    }
+
+    /// Gives a source that plays into the voice the same controls, over sound that's prepared here.
+    function follow(source, voice) {
+      if (Object.hasOwn(source, 'start')) return;
+      let rate = source.playbackRate.value;
+      let run = null;
+      let ended = null;
+      const play = (when, from, at = voice.runs.length) => {
+        const step = rate * source.buffer.sampleRate / voice.context.sampleRate;
+        run = {
+          buffer: source.buffer, when, from, rate, step, start: null, end: null, made: 0, given: 0,
+          total: Math.max(0, Math.floor((source.buffer.duration - from) * voice.context.sampleRate / rate)),
+          playing: new Set(), complete: false, stopped: false,
+          finish: () => { if (ended) ended.call(source, new Event('ended')); },
+        };
+        voice.runs.splice(at, 0, run);
+        prepare(voice);
+      };
+      const stop = () => {
+        if (!run || run.stopped) return;
+        run.stopped = true;
+        voice.runs = voice.runs.filter((each) => each !== run);
+        for (const playing of run.playing) {
+          playing.onended = null;
+          playing.stop();
+          playing.disconnect();
+        }
+      };
+      define(source, 'start', (when = 0, offset = 0) => play(when, offset));
+      define(source, 'stop', () => { stop(); prepare(voice); });
+      Object.defineProperty(source, 'onended', { configurable: true, get: () => ended, set: (handler) => { ended = handler; } });
+      // On the source itself: the engine makes its own speed control afresh whenever it likes.
+      define(source, 'playbackRate', {
+        get value() { return rate; },
+        set value(value) {
+          const old = run;
+          const was = rate;
+          rate = value;
+          if (!old || old.stopped || was === value) return;
+          // Carry on from the word being spoken.
+          const now = voice.context.currentTime;
+          const began = old.start !== null && now > old.start;
+          const at = voice.runs.indexOf(old);
+          stop();
+          play(began ? 0 : old.when, began ? Math.min(old.buffer.duration, old.from + (now - old.start) * was) : old.from, at < 0 ? undefined : at);
+        },
+      });
+    }
+
+    function schedule(voice, run, buffer, offset, length) {
+      const { context } = voice;
+      const at = voice.runs.indexOf(run);
+      const soonest = Math.ceil((context.currentTime + MARGIN) * context.sampleRate);
+      // Counted in samples, so that one piece follows the last exactly.
+      let start = run.end;
+      if (start === null) start = Math.max(Math.round(run.when * context.sampleRate), at > 0 ? voice.runs[at - 1].end : 0);
+      const late = Math.max(0, soonest - start);
+      start += late;
+      run.start = (run.start === null ? start : run.start * context.sampleRate + late) / context.sampleRate;
+      run.end = start + length;
+      const playing = context.createBufferSource();
+      playing.buffer = buffer;
+      connectNow.call(playing, voice.node);
+      playing.onended = () => {
+        run.playing.delete(playing);
+        playing.disconnect();
+        if (run.complete && !run.playing.size) {
+          voice.runs = voice.runs.filter((each) => each !== run);
+          run.finish();
+        }
+        prepare(voice);
+      };
+      run.playing.add(playing);
+      playing.start(start / context.sampleRate, offset);
+    }
+
+    /// Prepares the next piece of the voice, unless there's enough of it ready.
+    function prepare(voice) {
+      if (voice.waiting) return;
+      const { context } = voice;
+      const at = voice.runs.findIndex((each) => !each.complete);
+      if (at < 0) return;
+      const run = voice.runs[at];
+      if (run.rate === 1 || !run.total) {
+        // Nothing to reshape: the engine plays it as it is.
+        run.complete = true;
+        schedule(voice, run, run.buffer, run.from, run.total);
+        prepare(voice);
+        return;
+      }
+      const end = run.end !== null ? run.end : at > 0 ? voice.runs[at - 1].end : 0;
+      if (end / context.sampleRate - context.currentTime > AHEAD) return;
+
+      const longest = Math.min(LONGEST_PIECE, FIRST_PIECE + run.given / context.sampleRate);
+      const count = Math.ceil(longest * context.sampleRate / 128) * 128;
+      const from = run.from * run.buffer.sampleRate + run.given * run.step;
+      const first = Math.floor(from);
+      const channels = [];
+      for (let c = 0; c < run.buffer.numberOfChannels; c++) {
+        channels.push(run.buffer.getChannelData(c).slice(first, Math.ceil(from + count * run.step) + 2));
+      }
+      voice.waiting = run;
+      voice.worker.postMessage({
+        channels, start: from - first, step: run.step, pitch: 1 / run.rate, count, total: run.total,
+        first: !run.given, last: run.given + count >= run.total,
+      }, channels.map((samples) => samples.buffer));
+      run.given += count;
+    }
   }
 
   let fullscreenElement = null;
