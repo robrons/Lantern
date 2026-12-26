@@ -98,6 +98,33 @@ static void LanternInstallEngineFixes(void) {
     }
 }
 
+/// Keeps what sites save (their storage and databases, where many keep your sign-in) in Caches.
+/// The engine's own choice is a folder in Library, which tvOS doesn't let apps write to, so on
+/// the TV sites lost everything but their cookies each time Lantern closed. (tvOS can still
+/// clear Caches when the TV runs low on space.)
+///
+/// The engine looks Library up once, as it sets up its shared data store, so that one lookup is
+/// answered with Caches. Using a store of Lantern's own instead would start with no cookies.
+static void LanternKeepSiteDataInCaches(void) {
+    SEL lookUp = @selector(URLForDirectory:inDomain:appropriateForURL:create:error:);
+    Method method = class_getInstanceMethod(NSFileManager.class, lookUp);
+    if (method == NULL || !NSThread.isMainThread) {
+        return;
+    }
+    typedef NSURL *(*LookUp)(id, SEL, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL *, BOOL, NSError **);
+    LookUp original = (LookUp)method_getImplementation(method);
+    IMP redirected = imp_implementationWithBlock(^NSURL *(id manager, NSSearchPathDirectory directory, NSSearchPathDomainMask domain,
+                                                          NSURL *item, BOOL create, NSError **error) {
+        if (directory == NSLibraryDirectory && NSThread.isMainThread) {
+            directory = NSCachesDirectory;
+        }
+        return original(manager, lookUp, directory, domain, item, create, error);
+    });
+    method_setImplementation(method, redirected);
+    LanternGet(NSClassFromString(@"WKWebsiteDataStore"), @"defaultDataStore");
+    method_setImplementation(method, (IMP)original);
+}
+
 static BOOL LanternLoadEngine(void) {
     static BOOL available = NO;
     static dispatch_once_t onceToken;
@@ -118,6 +145,7 @@ static BOOL LanternLoadEngine(void) {
             && NSClassFromString(@"WKContentWorld") != Nil;
         if (available) {
             LanternInstallEngineFixes();
+            LanternKeepSiteDataInCaches();
         }
     });
     return available;
@@ -612,6 +640,11 @@ static NSMapTable *LanternOwnersByEngine(void) {
     id preferences = [NSClassFromString(@"WKPreferences") new];
     for (NSString *name in @[@"_setMediaSourceEnabled:", @"_setManagedMediaSourceEnabled:", @"_setEnabled:forFeature:", @"_setBoolValue:forKey:"]) {
         [lines addObject:[NSString stringWithFormat:@"%@ %@", name, [preferences respondsToSelector:NSSelectorFromString(name)] ? @"yes" : @"no"]];
+    }
+    id store = LanternGet(LanternGet(NSClassFromString(@"WKWebsiteDataStore"), @"defaultDataStore"), @"_configuration");
+    for (NSString *name in @[@"generalStorageDirectory", @"_webStorageDirectory", @"_indexedDBDatabaseDirectory"]) {
+        NSURL *folder = LanternGet(store, name);
+        [lines addObject:[NSString stringWithFormat:@"%@ %@ exists %d", name, folder.path, [folder checkResourceIsReachableAndReturnError:nil]]];
     }
     id features = LanternGet(NSClassFromString(@"WKPreferences"), @"_features");
     for (id feature in features) {
