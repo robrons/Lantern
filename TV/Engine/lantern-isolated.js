@@ -70,13 +70,18 @@
   const TEXT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'password', 'number',
     'date', 'datetime-local', 'month', 'week', 'time']);
 
+  const isTextField = (e) => (e.tagName === 'TEXTAREA'
+    || (e.tagName === 'INPUT' && TEXT_TYPES.has((e.type || 'text').toLowerCase()))) && !e.disabled && !e.readOnly;
+  const isList = (e) => e.tagName === 'SELECT' && !e.disabled && !e.multiple;
+
+  // A label stands for its control and nothing further up. The control is often inside the
+  // label, so carrying on up from it would come back to the label, around and around forever.
+
   function textFieldFor(el) {
     for (let e = el; e && e.nodeType === 1; e = parentOf(e)) {
-      if (e.tagName === 'TEXTAREA' && !e.disabled && !e.readOnly) return e;
-      if (e.tagName === 'INPUT') {
-        return TEXT_TYPES.has((e.type || 'text').toLowerCase()) && !e.disabled && !e.readOnly ? e : null;
-      }
-      if (e.tagName === 'LABEL' && e.control) return textFieldFor(e.control);
+      if (isTextField(e)) return e;
+      if (e.tagName === 'INPUT') return null;
+      if (e.tagName === 'LABEL' && e.control) return isTextField(e.control) ? e.control : null;
       if (e.isContentEditable) {
         let host = e;
         while (parentOf(host) && parentOf(host).isContentEditable) host = parentOf(host);
@@ -89,8 +94,8 @@
 
   function selectFor(el) {
     for (let e = el; e && e.nodeType === 1; e = parentOf(e)) {
-      if (e.tagName === 'SELECT') return e.disabled || e.multiple ? null : e;
-      if (e.tagName === 'LABEL' && e.control) return selectFor(e.control);
+      if (e.tagName === 'SELECT') return isList(e) ? e : null;
+      if (e.tagName === 'LABEL' && e.control) return isList(e.control) ? e.control : null;
       if (e === document.body) break;
     }
     return null;
